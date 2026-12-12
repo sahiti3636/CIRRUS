@@ -1,0 +1,3 @@
+[toolchain]
+channel = "1.85.0"          # minimum; bump deliberately in its own commit
+components = ["rustfmt", "clippy"]

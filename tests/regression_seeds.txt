@@ -1,0 +1,3 @@
+# Simulator seeds that once failed. `cargo sim --regression` runs every seed
+# listed here; CI runs it on every change. One seed per line (hex or decimal),
+# optionally followed by `# <docs/bugs.md entry>`. Never delete a line.

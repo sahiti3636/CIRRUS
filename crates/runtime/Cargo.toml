@@ -1,0 +1,22 @@
+[package]
+name = "cirrus-runtime"
+description = "Traits for every source of nondeterminism (Clock, Rng, Spawner, Sleep) plus the ReadAt range-reader trait"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+# Test-only helpers (`block_on`). Enable ONLY from [dev-dependencies]; a normal
+# dependency on this feature would leak a non-simulator executor into library code.
+test-util = []
+
+[dependencies]
+bytes.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

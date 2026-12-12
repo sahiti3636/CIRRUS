@@ -1,0 +1,39 @@
+[package]
+name = "cirrus-storage"
+description = "ObjectStore trait + S3, LocalFs and simulated (fault-injecting) implementations"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+# Exposes `contract` (the shared ObjectStore contract suite) for adapter tests.
+# Enable ONLY from [dev-dependencies].
+test-util = []
+# The S3 adapter (src/s3.rs). Off by default so tokio and the AWS SDK never
+# enter the dependency graph of cirrus-engine or the simulator (CLAUDE.md
+# §2–3); binaries (cirrus-cli) enable it.
+s3 = ["dep:aws-sdk-s3", "dep:aws-credential-types", "dep:aws-smithy-runtime-api", "dep:tokio"]
+
+[dependencies]
+cirrus-runtime.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+# LocalFs adapter only: safe flock wrapper (std::fs::File::lock needs Rust 1.89;
+# the workspace forbids unsafe). No threads, timers or randomness.
+fs4 = { version = "0.13", default-features = false, features = ["sync"] }
+aws-sdk-s3 = { version = "1", optional = true, features = ["behavior-version-latest"] }
+aws-credential-types = { version = "1", optional = true, features = ["hardcoded-credentials"] }
+aws-smithy-runtime-api = { version = "1", optional = true }
+tokio = { version = "1", optional = true, features = ["rt-multi-thread", "macros"] }
+
+[dev-dependencies]
+cirrus-runtime = { workspace = true, features = ["test-util"] }
+cirrus-format.workspace = true
+# S3 adapter unit tests only (src/s3.rs, `--features s3`): a canned-response
+# HTTP client, to drive status codes a live MinIO never returns (409).
+aws-smithy-http-client = { version = "1", features = ["test-util"] }
+http = "1"
+
+[lints]
+workspace = true

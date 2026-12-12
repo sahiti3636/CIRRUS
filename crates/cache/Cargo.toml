@@ -1,0 +1,21 @@
+[package]
+name = "cirrus-cache"
+description = "Block cache (memory) and checksummed disk cache"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+cirrus-core.workspace = true
+cirrus-runtime.workspace = true
+bytes.workspace = true
+crc32c.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+cirrus-runtime = { workspace = true, features = ["test-util"] }
+proptest.workspace = true
+
+[lints]
+workspace = true

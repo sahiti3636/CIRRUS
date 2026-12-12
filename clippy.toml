@@ -1,0 +1,60 @@
+# Determinism lint (CLAUDE.md §5). This root file applies to EVERY crate in the
+# workspace; exemptions are explicit `#![allow(...)]`s, listed in CLAUDE.md §5.
+
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+
+disallowed-methods = [
+  # Time -> cirrus_runtime::Clock / Sleep
+  { path = "std::time::Instant::now", reason = "use cirrus_runtime::Clock (CLAUDE.md §5)" },
+  { path = "std::time::SystemTime::now", reason = "use cirrus_runtime::Clock (CLAUDE.md §5)" },
+  { path = "std::thread::sleep", reason = "use cirrus_runtime::Sleep (CLAUDE.md §5)" },
+  { path = "tokio::time::sleep", reason = "use cirrus_runtime::Sleep (CLAUDE.md §5)" },
+  { path = "tokio::time::sleep_until", reason = "use cirrus_runtime::Sleep (CLAUDE.md §5)" },
+  { path = "tokio::time::timeout", reason = "use cirrus_runtime::Clock/Sleep (CLAUDE.md §5)" },
+  { path = "tokio::time::interval", reason = "use cirrus_runtime::Sleep (CLAUDE.md §5)" },
+  { path = "tokio::time::Instant::now", reason = "use cirrus_runtime::Clock (CLAUDE.md §5)" },
+
+  # Randomness -> cirrus_runtime::Rng
+  { path = "rand::thread_rng", reason = "use cirrus_runtime::Rng (CLAUDE.md §5)" },
+  { path = "rand::rng", reason = "use cirrus_runtime::Rng (CLAUDE.md §5)" },
+  { path = "rand::random", reason = "use cirrus_runtime::Rng (CLAUDE.md §5)" },
+  { path = "uuid::Uuid::new_v4", reason = "use cirrus_runtime::Rng (CLAUDE.md §5)" },
+  { path = "uuid::Uuid::now_v7", reason = "use cirrus_runtime::Rng + Clock (CLAUDE.md §5)" },
+
+  # Threads / tasks -> cirrus_runtime::Spawner
+  { path = "std::thread::spawn", reason = "use cirrus_runtime::Spawner (CLAUDE.md §5)" },
+  { path = "tokio::spawn", reason = "use cirrus_runtime::Spawner (CLAUDE.md §5)" },
+  { path = "tokio::task::spawn", reason = "use cirrus_runtime::Spawner (CLAUDE.md §5)" },
+  { path = "tokio::task::spawn_blocking", reason = "use cirrus_runtime::Spawner (CLAUDE.md §5)" },
+
+  # Filesystem / network -> ObjectStore, ReadAt, or the disk-cache trait
+  { path = "std::fs::read", reason = "use ObjectStore / ReadAt / disk-cache trait (CLAUDE.md §5)" },
+  { path = "std::fs::read_to_string", reason = "use ObjectStore / ReadAt / disk-cache trait (CLAUDE.md §5)" },
+  { path = "std::fs::write", reason = "use ObjectStore / disk-cache trait (CLAUDE.md §5)" },
+  { path = "std::fs::read_dir", reason = "use ObjectStore / disk-cache trait (CLAUDE.md §5)" },
+  { path = "std::fs::create_dir", reason = "use ObjectStore / disk-cache trait (CLAUDE.md §5)" },
+  { path = "std::fs::create_dir_all", reason = "use ObjectStore / disk-cache trait (CLAUDE.md §5)" },
+  { path = "std::fs::remove_file", reason = "use ObjectStore / disk-cache trait (CLAUDE.md §5)" },
+  { path = "std::fs::remove_dir_all", reason = "use ObjectStore / disk-cache trait (CLAUDE.md §5)" },
+  { path = "std::fs::rename", reason = "use ObjectStore / disk-cache trait (CLAUDE.md §5)" },
+  { path = "std::fs::metadata", reason = "use ObjectStore / disk-cache trait (CLAUDE.md §5)" },
+  { path = "std::fs::File::open", reason = "use ObjectStore / ReadAt / disk-cache trait (CLAUDE.md §5)" },
+  { path = "std::fs::File::create", reason = "use ObjectStore / disk-cache trait (CLAUDE.md §5)" },
+  { path = "std::fs::OpenOptions::open", reason = "use ObjectStore / disk-cache trait (CLAUDE.md §5)" },
+  { path = "std::net::TcpStream::connect", reason = "use ObjectStore (CLAUDE.md §5)" },
+  { path = "std::net::TcpListener::bind", reason = "no direct network I/O in deterministic code (CLAUDE.md §5)" },
+  { path = "std::net::UdpSocket::bind", reason = "no direct network I/O in deterministic code (CLAUDE.md §5)" },
+]
+
+disallowed-types = [
+  # The default hasher is randomly seeded per process, so iteration order is
+  # nondeterministic. Use BTreeMap/BTreeSet, or a hasher seeded from Rng with a
+  # local, commented #[allow] where order provably does not matter.
+  { path = "std::collections::HashMap", reason = "nondeterministic iteration order; use BTreeMap (CLAUDE.md §5)" },
+  { path = "std::collections::HashSet", reason = "nondeterministic iteration order; use BTreeSet (CLAUDE.md §5)" },
+  { path = "std::collections::hash_map::RandomState", reason = "randomly seeded hasher (CLAUDE.md §5)" },
+  { path = "rand::rngs::ThreadRng", reason = "use cirrus_runtime::Rng (CLAUDE.md §5)" },
+  { path = "rand::rngs::OsRng", reason = "use cirrus_runtime::Rng (CLAUDE.md §5)" },
+]

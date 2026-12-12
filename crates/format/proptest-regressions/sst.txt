@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc c266048e1b44b29217b13b815b8f31c0e518bd7f83a79ba4bc93168b35d852d6 # shrinks to m = {InternalKey { user_key: b"", seq: 6, kind: Delete }: [], InternalKey { user_key: b"", seq: 6, kind: Put }: []}, opts = SstWriterOptions { block_size: 32, restart_interval: 1, bloom_bits_per_key: 1 }, probes = [([], 0)]

@@ -1,0 +1,21 @@
+[package]
+name = "cirrus-format"
+description = "Byte formats: internal keys, SST (blocks, index, bloom, footer), WAL objects, manifest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+cirrus-runtime.workspace = true
+bytes.workspace = true
+crc32c.workspace = true
+thiserror.workspace = true
+prost.workspace = true
+
+[dev-dependencies]
+cirrus-runtime = { workspace = true, features = ["test-util"] }
+proptest.workspace = true
+
+[lints]
+workspace = true

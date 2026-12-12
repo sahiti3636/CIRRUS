@@ -1,0 +1,41 @@
+// Cirrus manifest body, FORMAT_VERSION 1. Documentation of the wire schema:
+// the Rust code uses hand-derived prost structs (crates/format/src/manifest.rs)
+// that must match this file exactly. The bytes are frozen by
+// tests/fixtures/manifest_v1.bin (see manifest::tests::golden_*).
+//
+// Every manifest object is `object header (56 bytes, kind = manifest) ||
+// Manifest` (docs/format.md §Object header, §Manifest).
+//
+// Rules: never renumber or reuse a tag; only add new tags. proto3 omits
+// scalar fields equal to their default (0 / empty), and readers treat a
+// missing field as its default.
+syntax = "proto3";
+
+package cirrus.manifest.v1;
+
+message Manifest {
+  uint64 version             = 1;  // must equal the version in the object key
+  uint64 writer_epoch        = 2;
+  uint64 compactor_epoch     = 3;
+  uint64 replay_after_wal_id = 4;  // WAL ids <= this are covered by SSTs
+  repeated SstInfo l0        = 5;  // newest first
+  repeated SortedRun sorted_runs = 6;  // newest first
+  uint64 next_seq            = 7;  // > every seq in any referenced SST
+  reserved 8;                      // checkpoints (stretch goal)
+  uint64 flushed_seq         = 9;  // every seq <= this is in an SST; only grows
+}
+
+message SstInfo {
+  bytes  id          = 1;  // 16 bytes, big-endian u128 (ULID-like)
+  bytes  first_key   = 2;  // encoded internal key: user_key || !seq (BE u64) || kind
+  bytes  last_key    = 3;
+  uint64 size        = 4;
+  uint64 min_seq     = 5;
+  uint64 max_seq     = 6;
+  uint64 num_entries = 7;
+}
+
+message SortedRun {
+  uint64 id = 1;
+  repeated SstInfo ssts = 2;  // ascending, non-overlapping by user key
+}
