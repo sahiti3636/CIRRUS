@@ -144,6 +144,24 @@ mod tests {
         }
     }
 
+    /// An entry written by another format version, even an intact one, is
+    /// rejected; the cache then treats it as a miss (docs/format.md).
+    #[test]
+    fn other_versions_are_rejected_even_with_a_valid_crc() {
+        for version in [0u8, 2, 0xff] {
+            let mut v = encode(K, b"block").to_vec();
+            v.truncate(v.len() - 4);
+            v[4] = version;
+            let crc = crc32c::crc32c(&v);
+            v.extend_from_slice(&crc.to_le_bytes());
+            assert_eq!(
+                decode(K, &Bytes::from(v)),
+                Err("unknown version"),
+                "{version}"
+            );
+        }
+    }
+
     proptest! {
         /// Every single-bit flip anywhere in an entry is detected.
         #[test]

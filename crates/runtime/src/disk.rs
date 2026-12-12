@@ -1,5 +1,5 @@
+use crate::BoxFuture;
 use bytes::Bytes;
-use cirrus_runtime::BoxFuture;
 
 /// Errors from a [`DiskStore`]. To the cache, every one of them is a miss.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -15,9 +15,16 @@ pub enum DiskError {
 
 /// The local disk under the disk cache: a flat namespace of whole files.
 ///
+/// **Names** are flat: 1–255 bytes of `[A-Za-z0-9._-]`, not starting with `.`.
+/// An implementation may reject any other name with [`DiskError::Io`].
+///
+/// Implementations: `cirrus_cache::SimDisk` (simulation, fault injection) and
+/// `cirrus_storage::LocalDisk` (a real directory). Both run the shared
+/// contract suite, `disk_contract` (feature `test-util`).
+///
 /// This is the only way the cache touches a disk, so restricted crates never
 /// call the filesystem directly (CLAUDE.md §5) and the simulator can swap in
-/// [`SimDisk`](crate::SimDisk). The cache assumes nothing a real disk doesn't
+/// `cirrus_cache::SimDisk`. The cache assumes nothing a real disk doesn't
 /// guarantee: writes may be torn, fsync may silently do nothing, and reads may
 /// return flipped bits. It verifies a checksum on every read instead.
 pub trait DiskStore: Send + Sync {

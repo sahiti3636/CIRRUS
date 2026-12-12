@@ -10,7 +10,7 @@ use cirrus_runtime::{BoxFuture, ReadAt, ReadError, Tail};
 use crate::entry::{self, ENTRY_OVERHEAD};
 use crate::lru::Lru;
 use crate::stats::{CacheStats, Counters, bump};
-use crate::{DiskError, DiskStore};
+use cirrus_runtime::{DiskError, DiskStore};
 
 /// A data block's identity. SSTs are immutable, so the bytes under a key never
 /// change and the cache never needs invalidation (CLAUDE.md §4.1, §4.10).

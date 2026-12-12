@@ -30,6 +30,9 @@ tokio = { version = "1", optional = true, features = ["rt-multi-thread", "macros
 [dev-dependencies]
 cirrus-runtime = { workspace = true, features = ["test-util"] }
 cirrus-format.workspace = true
+# LocalDisk tests only (src/local_disk.rs): BlockCache over a real disk, with
+# real threads, which only this exempt module may use (CLAUDE.md §5).
+cirrus-cache.workspace = true
 # S3 adapter unit tests only (src/s3.rs, `--features s3`): a canned-response
 # HTTP client, to drive status codes a live MinIO never returns (409).
 aws-smithy-http-client = { version = "1", features = ["test-util"] }

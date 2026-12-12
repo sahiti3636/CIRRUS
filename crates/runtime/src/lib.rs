@@ -10,6 +10,9 @@
 #[cfg(any(test, feature = "test-util"))]
 mod block_on;
 mod clock;
+mod disk;
+#[cfg(any(test, feature = "test-util"))]
+pub mod disk_contract;
 mod read_at;
 mod rng;
 mod spawn;
@@ -20,6 +23,7 @@ use std::pin::Pin;
 #[cfg(any(test, feature = "test-util"))]
 pub use block_on::block_on;
 pub use clock::{Clock, ManualClock, Sleep, Timestamp};
+pub use disk::{DiskError, DiskStore};
 pub use read_at::{ReadAt, ReadError, Tail};
 pub use rng::{Rng, SeededRng};
 pub use spawn::Spawner;

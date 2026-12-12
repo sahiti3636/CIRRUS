@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use bytes::Bytes;
 use cirrus_runtime::{BoxFuture, Rng};
 
-use crate::{DiskError, DiskStore};
+use cirrus_runtime::{DiskError, DiskStore};
 
 /// One injected disk fault.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -295,6 +295,17 @@ mod tests {
 
     fn write(d: &SimDisk, name: &str, data: &[u8]) -> Result<(), DiskError> {
         block_on(d.write(name, Bytes::copy_from_slice(data)))
+    }
+
+    /// The shared `DiskStore` contract, with no faults configured.
+    mod contract {
+        fn make() -> std::sync::Arc<super::SimDisk> {
+            std::sync::Arc::new(super::sim(0))
+        }
+        cirrus_runtime::disk_store_contract_tests!(
+            make = make,
+            block_on = cirrus_runtime::block_on
+        );
     }
 
     #[test]

@@ -858,7 +858,8 @@ fn repeated_get_from_an_sst_is_served_by_the_block_cache() {
 
 #[test]
 fn a_restarted_writer_reads_blocks_from_the_disk_cache() {
-    use cirrus_cache::{BlockCache, BlockCacheOptions, DiskStore, SimDisk};
+    use cirrus_cache::{BlockCache, BlockCacheOptions, SimDisk};
+    use cirrus_runtime::DiskStore;
     let w = world();
     let disk = Arc::new(SimDisk::new(Arc::new(SeededRng::new(1)), None));
     let cache = || {

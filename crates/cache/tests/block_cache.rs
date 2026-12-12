@@ -9,9 +9,9 @@ use std::task::{Context, Poll, Waker};
 use bytes::Bytes;
 use cirrus_cache::{
     BlockCache, BlockCacheOptions, BlockKey, CacheStats, CrashMode, DiskFault, DiskFaultConfig,
-    DiskStore, ENTRY_OVERHEAD, SimDisk,
+    ENTRY_OVERHEAD, SimDisk,
 };
-use cirrus_runtime::{BoxFuture, ReadAt, ReadError, SeededRng, Tail, block_on};
+use cirrus_runtime::{BoxFuture, DiskStore, ReadAt, ReadError, SeededRng, Tail, block_on};
 use proptest::prelude::*;
 
 const SST: u128 = 0xabc;
@@ -184,6 +184,32 @@ fn disk_entries_survive_a_restart() {
     assert_eq!(src.reads(), 3, "no store reads after the restart");
     assert_eq!(c2.stats().disk_hits, 3);
     assert_eq!(c2.disk_used(), (50 + 51 + 52) + 3 * ENTRY_OVERHEAD);
+}
+
+/// An intact entry from another format version (e.g. left by an older or
+/// newer binary) is a miss, never an error: refetched, then overwritten.
+#[test]
+fn an_entry_of_another_version_is_a_miss_and_is_rewritten() {
+    let (data, t) = blocks(1, |_| 64);
+    let src = Source::new(data.clone());
+    let d = disk(4);
+    let name = format!("{SST:032x}-{:016x}.blk", t[0].0);
+    let mut v = b"CBLK\x02".to_vec();
+    v.extend_from_slice(&SST.to_le_bytes());
+    v.extend_from_slice(&t[0].0.to_le_bytes());
+    v.extend_from_slice(&t[0].1.to_le_bytes());
+    v.extend_from_slice(&data);
+    let crc = crc32c::crc32c(&v);
+    v.extend_from_slice(&crc.to_le_bytes());
+    block_on(d.write(&name, Bytes::from(v))).expect("plant v2 entry");
+
+    let c = reopen(&d, &opts(1 << 20, 1 << 20));
+    assert_eq!(c.disk_used(), 64 + ENTRY_OVERHEAD, "indexed by name");
+    expect_block(&c, &src, &t, 0);
+    let s = c.stats();
+    assert_eq!((s.disk_hits, s.disk_corrupt, s.store_fetches), (0, 1, 1));
+    let rewritten = block_on(d.read(&name)).expect("entry");
+    assert_eq!(rewritten[4], 1, "overwritten with the current version");
 }
 
 #[test]
