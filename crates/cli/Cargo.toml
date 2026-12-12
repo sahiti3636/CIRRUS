@@ -6,10 +6,24 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+# `--store s3:BUCKET` in the binaries. Off by default so a plain workspace
+# build doesn't compile the AWS SDK; build with `--features s3` to enable it.
+s3 = ["cirrus-storage/s3"]
+
 [dependencies]
 cirrus-engine.workspace = true
+cirrus-runtime.workspace = true
+cirrus-storage.workspace = true
 cirrus-sim.workspace = true
 cirrus-bench.workspace = true
+# Binaries only (CLAUDE.md §2: tokio only in production adapters and
+# binaries): drives the engine's futures, real timers.
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+
+[dev-dependencies]
+cirrus-runtime = { workspace = true, features = ["test-util"] }
+cirrus-format.workspace = true
 
 [lints]
 workspace = true

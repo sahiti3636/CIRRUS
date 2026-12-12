@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 6d6a2d5ac800a7ca76e48e3b2db3a19f5df6c2aee7b40cd57800120fa20c2dce # shrinks to steps = [Put(0), Put(3), Put(2), Put(1), Flush, Put(0), Compact, Flush, Compact], policy = CompactionPolicy { l0_trigger: 1, size_ratio: 0, max_sorted_runs: 2, target_sst_bytes: 1 }
+cc 10f6ce08b5600e70b7610213ac3780233f4721f88799b5cf087a1c8842c294c0 # shrinks to steps = [Put(1), Flush, Put(0), Flush, Delete(1), Flush, Compact], policy = CompactionPolicy { l0_trigger: 1, size_ratio: 0, max_sorted_runs: 1, target_sst_bytes: 1 }

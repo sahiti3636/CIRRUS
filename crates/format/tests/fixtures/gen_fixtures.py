@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Independent encoder for Cirrus golden fixtures (FORMAT_VERSION 1).
+"""Independent encoder for Cirrus golden fixtures.
+
+Fixtures: manifest_v1.bin, wal_v1.bin (format version 1) and manifest_v2.bin
+(manifest format version 2: adds last_compaction_id, tag 10).
 
 Written from docs/format.md and the protobuf wire format, NOT from the Rust
 code, so the golden tests check the Rust encoder against the spec. Regenerate
@@ -95,23 +98,33 @@ def sst_info(id128, first, last, size, min_seq, max_seq, n):
             + f_u64(6, max_seq) + f_u64(7, n))
 
 
-def object_(magic, role, epoch, token, body):
-    h = magic + struct.pack("<I", 1) + bytes([role, 0, 0, 0]) + struct.pack("<Q", epoch)
+def object_(magic, role, epoch, token, body, version=1):
+    h = magic + struct.pack("<I", version) + bytes([role, 0, 0, 0]) + struct.pack("<Q", epoch)
     h += token + struct.pack("<Q", len(body)) + struct.pack("<I", crc32c(body))
     h += struct.pack("<I", crc32c(h))
     assert len(h) == 56
     return h + body
 
 
-def manifest_fixture():
-    # Must match manifest::tests::golden_manifest() exactly.
+def manifest_body():
+    # Must match manifest::tests::golden_manifest(0) exactly.
     l0 = sst_info(0x0123456789ABCDEF_FEDCBA9876543210, (b"apple", 9, PUT), (b"melon", 5, DELETE), 4096, 5, 9, 4)
     r1 = sst_info(2, (b"a", 1, PUT), (b"b", 1, PUT), 100, 1, 2, 2)
     r2 = sst_info(3, (b"c", 3, PUT), (b"d", 4, DELETE), 200, 3, 4, 3)
     run = f_u64(1, 2) + f_msg(2, r1) + f_msg(2, r2)
     body = (f_u64(1, 7) + f_u64(2, 3) + f_u64(3, 0) + f_u64(4, 41)
             + f_msg(5, l0) + f_msg(6, run) + f_u64(7, 100) + f_u64(9, 99))
-    return object_(b"CIRRUSMF", 1, 3, write_token(42), body)
+    return body
+
+
+def manifest_fixture():
+    return object_(b"CIRRUSMF", 1, 3, write_token(42), manifest_body())
+
+
+def manifest_v2_fixture():
+    # Must match manifest::tests::golden_manifest(5): v2 header, tag 10 = 5.
+    body = manifest_body() + f_u64(10, 5)
+    return object_(b"CIRRUSMF", 1, 3, write_token(42), body, version=2)
 
 
 def wal_fixture():
@@ -124,7 +137,10 @@ def wal_fixture():
 
 
 if __name__ == "__main__":
-    for name, data in [("manifest_v1.bin", manifest_fixture()), ("wal_v1.bin", wal_fixture())]:
+    # Writing the v1 files again is harmless: the output is deterministic, and
+    # the golden tests fail if a v1 file's bytes ever change.
+    for name, data in [("manifest_v1.bin", manifest_fixture()), ("wal_v1.bin", wal_fixture()),
+                       ("manifest_v2.bin", manifest_v2_fixture())]:
         with open(os.path.join(HERE, name), "wb") as f:
             f.write(data)
         print(f"{name}: {len(data)} bytes, crc32c {crc32c(data):08x}")

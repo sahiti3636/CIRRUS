@@ -6,24 +6,24 @@
 //! `replay_after_wal_id`). A crash between any two steps loses no
 //! acknowledged write: the WAL still holds everything the manifest doesn't.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bytes::Bytes;
-use cirrus_cache::{BlockCache, CachedReader};
-use cirrus_core::{Lookup, Memtable};
+use cirrus_cache::BlockCache;
+use cirrus_core::{Lookup, Memtable, SourceIter};
 use cirrus_format::object::Role;
 use cirrus_format::{
-    InternalKey, Manifest, SstId, SstInfo, SstReader, SstReaderOptions, SstWriterOptions,
-    ValueKind, WalRecord,
+    InternalKey, Manifest, SstId, SstInfo, SstReaderOptions, SstWriterOptions, ValueKind, WalRecord,
 };
 use cirrus_runtime::{Clock, Rng, Sleep};
-use cirrus_storage::{ObjectReader, ObjectStore, PutMode};
+use cirrus_storage::{ObjectStore, PutMode};
 
 use crate::Error;
 use crate::io::Io;
 use crate::manifest::{Edit, commit, load_latest};
+use crate::read::{self, SstSet};
 use crate::wal::{FlushOutcome, WalOptions, WalWriter, read_wal};
 
 /// Every source of nondeterminism and I/O, injected (CLAUDE.md §5).
@@ -74,8 +74,6 @@ pub fn sst_key(root: &str, id: SstId) -> String {
     format!("{root}sst/{id}.sst")
 }
 
-type Sst = SstReader<CachedReader<ObjectReader<Arc<dyn ObjectStore>>>>;
-
 /// A frozen memtable awaiting flush.
 struct Frozen {
     table: Arc<Memtable>,
@@ -95,7 +93,6 @@ struct State {
     /// Oldest first.
     frozen: VecDeque<Frozen>,
     next_seq: u64,
-    ssts: BTreeMap<SstId, Arc<Sst>>,
 }
 
 /// What recovery found; returned by [`Db::open`] for tests and logging.
@@ -113,7 +110,7 @@ pub struct Db {
     opts: DbOptions,
     epoch: u64,
     wal: WalWriter,
-    cache: Arc<BlockCache>,
+    ssts: SstSet,
     state: Mutex<State>,
     flushing_memtable: AtomicBool,
 }
@@ -216,11 +213,13 @@ impl Db {
             .block_cache
             .clone()
             .unwrap_or_else(|| Arc::new(BlockCache::memory_only(DEFAULT_BLOCK_CACHE_BYTES)));
-        let mut ssts = BTreeMap::new();
-        for info in manifest.all_ssts() {
-            let sst = open_sst(&env, &opts, &cache, info.id).await?;
-            ssts.insert(info.id, Arc::new(sst));
-        }
+        let ssts = SstSet::new(
+            Arc::clone(&env.store),
+            root.clone(),
+            opts.sst_reader.clone(),
+            cache,
+        );
+        ssts.open_all(&manifest).await?;
 
         let recovery = Recovery {
             writer_epoch: epoch,
@@ -234,14 +233,13 @@ impl Db {
             manifest,
             frozen: VecDeque::new(),
             next_seq,
-            ssts,
         };
         let db = Db {
             env,
             opts,
             epoch,
             wal,
-            cache,
+            ssts,
             state: Mutex::new(state),
             flushing_memtable: AtomicBool::new(false),
         };
@@ -300,7 +298,7 @@ impl Db {
     /// (read-your-writes, CLAUDE.md §6.4).
     pub async fn get(&self, user_key: &[u8]) -> Result<Option<Bytes>, Error> {
         let snapshot = cirrus_format::key::MAX_SEQ;
-        let candidates: Vec<SstId> = {
+        let candidates = {
             let st = self.lock();
             let mems = std::iter::once(&st.active).chain(st.frozen.iter().rev().map(|f| &f.table));
             for m in mems {
@@ -310,46 +308,60 @@ impl Db {
                     None => {}
                 }
             }
-            let l0 = st.manifest.l0.iter().map(|i| i.id);
-            let runs = st.manifest.sorted_runs.iter().filter_map(|r| {
-                // SSTs in a run are ascending and non-overlapping: the only
-                // candidate is the first whose last key is >= user_key.
-                let i = r
-                    .ssts
-                    .partition_point(|s| &s.last_key.user_key[..] < user_key);
-                r.ssts
-                    .get(i)
-                    .filter(|s| &s.first_key.user_key[..] <= user_key)
-                    .map(|s| s.id)
-            });
-            l0.chain(runs).collect()
+            read::point_candidates(&st.manifest, user_key)
         };
-        for id in candidates {
-            let sst = self.sst(id).await?;
-            if let Some((k, v)) = sst.get(user_key, snapshot).await? {
-                return Ok(match k.kind {
-                    ValueKind::Put => Some(v),
-                    ValueKind::Delete => None,
+        Ok(read::get_in(&self.ssts, &candidates, user_key)
+            .await?
+            .flatten())
+    }
+
+    /// Every visible `(key, value)` with `start <= key < end` (`end: None`:
+    /// to the last key), in key order, as of now. Same sources and the same
+    /// newest-first order as [`Db::get`]; a tombstone hides older versions.
+    pub async fn scan(
+        &self,
+        start: &[u8],
+        end: Option<&[u8]>,
+    ) -> Result<Vec<(Bytes, Bytes)>, Error> {
+        let (mems, ids): (Vec<Arc<Memtable>>, Vec<SstId>) = {
+            let st = self.lock();
+            let mems = std::iter::once(&st.active)
+                .chain(st.frozen.iter().rev().map(|f| &f.table))
+                .cloned()
+                .collect();
+            (mems, st.manifest.all_ssts().map(|i| i.id).collect())
+        };
+        let mut children: Vec<read::Source> = mems
+            .iter()
+            .map(|m| SourceIter::Memtable(m.iter()))
+            .collect();
+        children.extend(read::sources(&self.ssts, &ids).await?);
+        read::range(children, start, end).await
+    }
+
+    /// Adopts the newest manifest if it is newer than ours, e.g. after the
+    /// compactor committed (otherwise the writer only sees compactions when
+    /// its next flush rebases). Returns the version now held. `EpochFenced`
+    /// if a newer writer took over.
+    pub async fn refresh_manifest(&self) -> Result<u64, Error> {
+        let latest = load_latest(&self.io(), &self.opts.root).await?;
+        let mut st = self.lock();
+        if let Some(m) = latest.filter(|m| m.version > st.manifest.version) {
+            if m.writer_epoch != self.epoch {
+                return Err(Error::EpochFenced {
+                    mine: self.epoch,
+                    current: m.writer_epoch,
                 });
             }
+            st.manifest = m;
         }
-        Ok(None)
+        Ok(st.manifest.version)
     }
 
     /// The block cache this `Db` reads SST data blocks through (its counters
     /// feed the M6 hit-rate benchmark).
     pub fn block_cache(&self) -> &Arc<BlockCache> {
-        &self.cache
-    }
-
-    /// The open reader for an SST, opening it on first use (SSTs another
-    /// process added, e.g. the compactor, arrive via rebased manifests).
-    async fn sst(&self, id: SstId) -> Result<Arc<Sst>, Error> {
-        if let Some(r) = self.lock().ssts.get(&id) {
-            return Ok(Arc::clone(r));
-        }
-        let r = Arc::new(open_sst(&self.env, &self.opts, &self.cache, id).await?);
-        Ok(Arc::clone(self.lock().ssts.entry(id).or_insert(r)))
+        self.ssts.cache()
     }
 
     /// Writes the current WAL batch (or retries the in-flight one).
@@ -473,15 +485,4 @@ impl Drop for ResetOnDrop<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
     }
-}
-
-async fn open_sst(
-    env: &Env,
-    opts: &DbOptions,
-    cache: &Arc<BlockCache>,
-    id: SstId,
-) -> Result<Sst, Error> {
-    let object = ObjectReader::new(Arc::clone(&env.store), sst_key(&opts.root, id));
-    let reader = cache.reader(id.as_u128(), object);
-    Ok(SstReader::open(reader, &opts.sst_reader).await?)
 }

@@ -87,6 +87,11 @@ pub struct Manifest {
     /// retried flush can test "already applied" against it even after
     /// compaction moved or merged the flushed SST (docs/design.md §6.2).
     pub flushed_seq: u64,
+    /// Id of the newest compaction this manifest reflects. Only compactor
+    /// commits advance it, by exactly the job id they commit, and job ids
+    /// increase, so a retried compaction tests "already applied" against it
+    /// (docs/design.md §6, §8). 0 means none yet. Manifest format v2.
+    pub last_compaction_id: u64,
 }
 
 // ---- protobuf wire types (private) -------------------------------------
@@ -138,6 +143,9 @@ struct PbManifest {
     // tag 8 is reserved for `checkpoints`.
     #[prost(uint64, tag = "9")]
     flushed_seq: u64,
+    // Manifest format v2.
+    #[prost(uint64, tag = "10")]
+    last_compaction_id: u64,
 }
 
 fn sst_to_pb(s: &SstInfo) -> PbSstInfo {
@@ -191,6 +199,7 @@ impl Manifest {
                 .collect(),
             next_seq: self.next_seq,
             flushed_seq: self.flushed_seq,
+            last_compaction_id: self.last_compaction_id,
         };
         ObjectHeader::new(ObjectKind::Manifest, role, epoch, token)
             .encode_object(&pb.encode_to_vec())
@@ -235,6 +244,7 @@ impl Manifest {
             sorted_runs,
             next_seq: pb.next_seq,
             flushed_seq: pb.flushed_seq,
+            last_compaction_id: pb.last_compaction_id,
         };
         if m.flushed_seq > 0 && m.flushed_seq >= m.next_seq {
             return Err(FormatError::corrupt(WHAT, "flushed_seq not below next_seq"));
@@ -288,8 +298,9 @@ mod tests {
             any::<u64>(),
             proptest::collection::vec((0u32..100, 0u32..100, 1u64..1000, any::<u128>()), 0..6),
             0usize..3,
+            any::<u64>(),
         )
-            .prop_map(|(version, we, ce, ra, raw, runs)| {
+            .prop_map(|(version, we, ce, ra, raw, runs, lc)| {
                 let l0: Vec<SstInfo> = raw
                     .iter()
                     .map(|&(a, b, s, id)| {
@@ -316,6 +327,7 @@ mod tests {
                     sorted_runs,
                     next_seq: 5000,
                     flushed_seq: ra % 5000,
+                    last_compaction_id: lc,
                 }
             })
     }
@@ -345,8 +357,9 @@ mod tests {
         }
     }
 
-    /// Must match `manifest_fixture()` in tests/fixtures/gen_fixtures.py.
-    fn golden_manifest() -> Manifest {
+    /// Must match `manifest_fixture()` (v1) and `manifest_v2_fixture()` (v2,
+    /// `last_compaction_id` = 5) in tests/fixtures/gen_fixtures.py.
+    fn golden_manifest(last_compaction_id: u64) -> Manifest {
         let info = |id: u128,
                     first: (&str, u64, ValueKind),
                     last: (&str, u64, ValueKind),
@@ -386,34 +399,48 @@ mod tests {
             }],
             next_seq: 100,
             flushed_seq: 99,
+            last_compaction_id,
         }
     }
 
     const MANIFEST_V1: &[u8] = include_bytes!("../tests/fixtures/manifest_v1.bin");
 
+    const MANIFEST_V2: &[u8] = include_bytes!("../tests/fixtures/manifest_v2.bin");
+
     #[test]
     fn golden_manifest_encoding_is_frozen() {
         // The fixture was produced by an independent Python encoder written
         // from the spec. If this fails, the byte format changed: that breaks
-        // every existing database. Bump FORMAT_VERSION and add a new fixture
-        // instead of regenerating this one (CLAUDE.md §7.2).
-        let enc = golden_manifest().encode(Role::Writer, 3, token(42));
+        // every existing database. Bump the manifest's format version and add
+        // a new fixture instead of regenerating this one (CLAUDE.md §7.2).
+        let enc = golden_manifest(5).encode(Role::Writer, 3, token(42));
         assert_eq!(
             &enc[..],
-            MANIFEST_V1,
-            "manifest bytes differ from the frozen v1 fixture"
+            MANIFEST_V2,
+            "manifest bytes differ from the frozen v2 fixture"
         );
     }
 
     #[test]
-    fn golden_manifest_fixture_still_decodes() {
-        let (h, m) =
-            Manifest::decode(&Bytes::from_static(MANIFEST_V1)).expect("v1 fixture decodes");
-        assert_eq!(
-            (h.role(), h.epoch(), h.token()),
-            (Role::Writer, 3, token(42))
-        );
-        assert_eq!(m, golden_manifest());
+    fn golden_manifest_fixtures_still_decode() {
+        for (fixture, last_compaction_id) in [(MANIFEST_V1, 0), (MANIFEST_V2, 5)] {
+            let (h, m) = Manifest::decode(&Bytes::from_static(fixture)).expect("fixture decodes");
+            assert_eq!(
+                (h.role(), h.epoch(), h.token()),
+                (Role::Writer, 3, token(42))
+            );
+            assert_eq!(m, golden_manifest(last_compaction_id));
+        }
+    }
+
+    /// v1 and v2 differ only in the header version and tag 10, so a v1
+    /// manifest is exactly a v2 one with `last_compaction_id = 0`.
+    #[test]
+    fn v1_fixture_is_v2_without_the_marker() {
+        let v2_of_v1 = golden_manifest(0).encode(Role::Writer, 3, token(42));
+        assert_eq!(&v2_of_v1[56..], &MANIFEST_V1[56..], "same body");
+        assert_eq!(&MANIFEST_V1[8..12], &1u32.to_le_bytes());
+        assert_eq!(&MANIFEST_V2[8..12], &2u32.to_le_bytes());
     }
 
     #[test]
@@ -421,6 +448,58 @@ mod tests {
         let m = Manifest::default();
         let (_, got) = Manifest::decode(&m.encode(Role::Writer, 0, token(3))).expect("decodes");
         assert_eq!(got, m);
+    }
+
+    /// Each `SstInfo` consistency rule rejects on its own (the rules are
+    /// OR-ed; a test violating several at once can't tell them apart).
+    #[test]
+    fn each_sst_info_rule_rejects_alone() {
+        let enc = |s: SstInfo| {
+            Manifest {
+                l0: vec![s],
+                next_seq: 10,
+                ..Default::default()
+            }
+            .encode(Role::Writer, 1, token(6))
+        };
+        assert!(
+            Manifest::decode(&enc(sst("a", "b", 1, 1))).is_ok(),
+            "control"
+        );
+        let mut seqs = sst("a", "b", 1, 1);
+        (seqs.min_seq, seqs.max_seq) = (5, 4);
+        assert!(Manifest::decode(&enc(seqs)).is_err_and(|e| e.is_corruption()));
+        let mut empty = sst("a", "b", 1, 1);
+        empty.num_entries = 0;
+        assert!(Manifest::decode(&enc(empty)).is_err_and(|e| e.is_corruption()));
+        let mut keys = sst("a", "b", 1, 1);
+        keys.first_key.user_key = Bytes::from_static(b"c");
+        assert!(Manifest::decode(&enc(keys)).is_err_and(|e| e.is_corruption()));
+    }
+
+    /// SSTs in a run may not even share a boundary user key: a key's
+    /// versions would then sit in two SSTs, and the binary search in
+    /// `Db::get` would look in only one.
+    #[test]
+    fn sorted_run_ssts_may_not_share_a_boundary_key() {
+        let run = |second_first: &str| Manifest {
+            sorted_runs: vec![SortedRun {
+                id: 1,
+                ssts: vec![sst("a", "c", 1, 1), sst(second_first, "e", 2, 2)],
+            }],
+            next_seq: 10,
+            ..Default::default()
+        };
+        let enc = |m: &Manifest| m.encode(Role::Writer, 1, token(7));
+        assert!(Manifest::decode(&enc(&run("d"))).is_ok(), "control");
+        assert!(Manifest::decode(&enc(&run("c"))).is_err_and(|e| e.is_corruption()));
+    }
+
+    #[test]
+    fn sst_id_debug_and_display_print_all_32_hex_digits() {
+        let id = SstId(0xab);
+        assert_eq!(format!("{id}"), format!("{:032x}", 0xab));
+        assert_eq!(format!("{id:?}"), format!("SstId({:032x})", 0xab));
     }
 
     #[test]

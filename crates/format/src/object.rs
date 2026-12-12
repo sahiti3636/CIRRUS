@@ -16,7 +16,7 @@ use std::fmt;
 use bytes::Bytes;
 use cirrus_runtime::Rng;
 
-use crate::{FORMAT_VERSION, FormatError, read_u32_le, read_u64_le};
+use crate::{FormatError, read_u32_le, read_u64_le};
 
 pub const HEADER_LEN: usize = 56;
 const WHAT: &str = "object header";
@@ -62,6 +62,28 @@ impl ObjectKind {
             ObjectKind::Wal => u64::from_le_bytes(*b"CIRRUSWL"),
             ObjectKind::Manifest => u64::from_le_bytes(*b"CIRRUSMF"),
         }
+    }
+
+    /// The `format_version` this build writes in the header of this kind
+    /// (docs/format.md §Object header). Versioned per kind, so a change to
+    /// one kind's body doesn't strand the others:
+    /// - WAL: 1.
+    /// - Manifest: 2, which adds `last_compaction_id` (tag 10). Older
+    ///   binaries reject v2 manifests: one that decoded a v2 manifest would
+    ///   drop the field when re-encoding it on its next commit, moving the
+    ///   compactor's "already applied" marker backwards (docs/design.md §6).
+    pub const fn format_version(self) -> u32 {
+        match self {
+            ObjectKind::Wal => 1,
+            ObjectKind::Manifest => 2,
+        }
+    }
+
+    /// Oldest `format_version` still readable. A v1 manifest decodes as
+    /// v2 with `last_compaction_id = 0`, which is exact: no v1 binary had a
+    /// compactor.
+    pub const fn min_readable_version(self) -> u32 {
+        1
     }
 }
 
@@ -121,7 +143,7 @@ impl ObjectHeader {
     pub fn encode_object(&self, body: &[u8]) -> Bytes {
         let mut out = Vec::with_capacity(HEADER_LEN + body.len());
         out.extend_from_slice(&self.kind.magic().to_le_bytes());
-        out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&self.kind.format_version().to_le_bytes());
         out.push(self.role as u8);
         out.extend_from_slice(&[0u8; 3]);
         out.extend_from_slice(&self.epoch.to_le_bytes());
@@ -175,7 +197,7 @@ pub fn decode_header(b: &[u8], expected: ObjectKind) -> Result<DecodedHeader, Fo
         });
     }
     let version = u32_at(8)?;
-    if version != FORMAT_VERSION {
+    if !(expected.min_readable_version()..=expected.format_version()).contains(&version) {
         return Err(FormatError::UnsupportedVersion(version));
     }
     let role = Role::from_u8(h[12]).ok_or(FormatError::corrupt(WHAT, "unknown role"))?;
@@ -272,6 +294,39 @@ mod tests {
             format!("{t:?}"),
             "WriteToken(000102030405060708090a0b0c0d0e0f)"
         );
+    }
+
+    /// Re-stamps `raw`'s header version and fixes the header crc.
+    fn with_version(raw: &[u8], version: u32) -> Vec<u8> {
+        let mut raw = raw.to_vec();
+        raw[8..12].copy_from_slice(&version.to_le_bytes());
+        let crc = crc32c::crc32c(&raw[..52]);
+        raw[52..56].copy_from_slice(&crc.to_le_bytes());
+        raw
+    }
+
+    #[test]
+    fn versions_are_per_kind_and_newer_ones_are_rejected() {
+        let tok = WriteToken::generate(&SeededRng::new(3));
+        for kind in [ObjectKind::Wal, ObjectKind::Manifest] {
+            let raw = ObjectHeader::new(kind, Role::Writer, 1, tok).encode_object(b"x");
+            let written = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+            assert_eq!(written, kind.format_version(), "{kind:?}");
+            for v in kind.min_readable_version()..=kind.format_version() {
+                let ok = Bytes::from(with_version(&raw, v));
+                assert!(decode_object(&ok, kind).is_ok(), "{kind:?} v{v}");
+            }
+            for v in [0, kind.format_version() + 1, u32::MAX] {
+                let bad = Bytes::from(with_version(&raw, v));
+                assert_eq!(
+                    decode_object(&bad, kind).map(|_| ()),
+                    Err(FormatError::UnsupportedVersion(v)),
+                    "{kind:?} v{v}"
+                );
+            }
+        }
+        assert_eq!(ObjectKind::Wal.format_version(), 1);
+        assert_eq!(ObjectKind::Manifest.format_version(), 2);
     }
 
     #[test]

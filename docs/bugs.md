@@ -85,18 +85,52 @@ These came from design review, test planning, mutation testing, and the first ru
 - **Fix (uncommitted):** `len == 0` is tested on its own and answered from HEAD (`offset ≤ size` → empty, else `OutOfRange`). Overflow of the range end is handled separately. The contract suite now passes against MinIO, 18/18.
 - **Invariant:** the store contract (design.md §3: exact range or `OutOfRange`). The engine reads a 56-byte header and SST byte ranges, which are never zero-length today, so no engine path was affected yet.
 
-### B-8. Block-cache single-flight had a window that allowed a second fetch
+### B-8. Block-cache single-flight relied on a re-check no test could reach (corrected in Phase 1)
 
-- **Found by:** `cargo-mutants` on `cirrus-cache` in M3a. The mutant `== → !=` in the leader's memory re-check (`BlockCache::fill`) survived. Working out why showed the re-check could only be reached in a multi-threaded race, and that the race itself was a defect.
-- **Symptom (by reasoning; not reproducible single-threaded):**
+- **Found by:** `cargo-mutants` on `cirrus-cache` in M3a. The mutant `== → !=` in the leader's memory re-check (`BlockCache::fill`) survived.
+- **Correction.** The first version of this entry said the old code could fetch a block twice. That was wrong. Re-reading the old code during Phase 1 showed the re-check did its job:
   1. Reader X misses memory.
-  2. Leader L, for the same block, finishes: it fills memory and removes its flight.
-  3. X finds no flight, becomes a new leader, and fetches again.
+  2. Leader L, for the same block, fills memory and removes its flight.
+  3. X finds no flight and becomes a new leader. Its first step, the re-check, finds the block in memory, and X returns it without a fetch.
 
-  The result is two reads for one burst of misses, which breaks "concurrent misses cost exactly one fetch". The data was always correct; only the cost was wrong.
-- **Root cause:** the memory check and the flight lookup were two separate critical sections. The re-check meant to cover the gap was dead code in every deterministic test.
-- **Fix (uncommitted):** `hit_join_or_lead` makes hit, join or lead one decision under the flights lock. Leaders fill memory before removing their flight, and the re-check is gone (design.md §7). Each branch is covered by deterministic tests. The same mutation round also added tests for gaps that weren't bugs:
-  - waiters with distinct wakers are all woken (`every_waiter_is_woken`);
-  - same-offset reads of different lengths, from a waiter and from disk;
-  - `SimDisk` fault semantics, including bit flips that must change the byte, even on `0xFF`.
+  So there was never a second fetch, and no wrong data or extra cost ever happened. The real defect was in testability. The one line that kept "concurrent misses cost exactly one fetch" true could only run when another thread landed between two lock sections. No deterministic test could reach it, so the mutant survived, and a later edit could have deleted the line without any test failing.
+- **Root cause:** the memory check and the flight lookup were two separate critical sections. The gap between them was covered by a re-check that only a real multi-threaded race could exercise.
+- **Can the simulator force it? No.** The window (X between its memory check and its flight lookup, or L between filling memory and removing its flight) has no `.await` inside it. A single-threaded cooperative scheduler, including the M4 simulator, only switches tasks at an `.await`, so no schedule can put a task in that window. Only real OS threads can. CLAUDE.md §6 records this, so M4 doesn't plan a scenario for it.
+- **Fix (uncommitted):**
+  - `hit_join_or_lead` makes hit, join or lead one decision under the flights lock.
+  - Leaders fill memory before removing their flight.
+  - The re-check is gone (design.md §7), and every branch is now covered by deterministic tests.
+  - The same mutation round also added tests for gaps that weren't bugs:
+    - waiters with distinct wakers are all woken (`every_waiter_is_woken`);
+    - same-offset reads of different lengths, from a waiter and from disk;
+    - `SimDisk` fault semantics, including bit flips that must change the byte, even on `0xFF`.
+- **Regression test (Phase 1):** `local_disk::tests::with_block_cache::b8_concurrent_misses_on_one_block_cost_one_fetch_memory_only` in `cirrus-storage`, the only crate allowed to spawn real threads (CLAUDE.md §5).
+  - Setup: 200 rounds, each with 8 threads released by a barrier onto one fresh block. Rounds alternate a 2 ms fetch and an instant one.
+  - Assertion: every block is fetched exactly once.
+  - Checked by reintroducing the gap: with the memory check moved back outside the flights lock and no re-check, the test failed 3 runs out of 3, with 2–5 duplicate fetches per run.
+  - The `..._with_local_disk` variant also asserts zero disk hits, which rules out a second leader. It can't catch this particular ordering bug, though: the leader fsyncs its disk entry between filling memory and removing its flight, so a late thread always finds the flight and joins it.
 - **Invariant:** single-flight (one object-store read per burst of misses on a block); cost, not correctness.
+
+### B-9. Compaction policy summed SST sizes with unchecked addition
+
+- **Found by:** the unit test `huge_sizes_saturate_instead_of_overflowing`, written alongside `compactor::pick` in M3b, before the code ever ran against a database.
+- **Symptom:** `pick` on a manifest whose SST sizes add up past `u64::MAX` panicked in debug builds ("attempt to add with overflow"). In release builds it would wrap instead, and the size-tiered decision ("does this run join the job?") would compare against a tiny wrapped total.
+- **Root cause:** `iter().map(|s| s.size).sum()` over sizes read from the manifest. A decoded manifest is checksum-valid, but nothing bounds its `size` fields. A real database won't reach 2⁶⁴ bytes, but a damaged or hostile manifest that passes its crc could, and the compactor must not panic on it.
+- **Fix (uncommitted):** sizes add with `saturating_add` (`total_bytes`), and so does the job's running total.
+- **Invariant:** library code never panics on input (CLAUDE.md §7.6).
+
+### B-10. `LocalDisk` temp-file names could exceed the OS file-name limit
+
+- **Found by:** the test `names_that_are_not_plain_files_are_rejected` (Phase 1, M3a), the first time it ran. The Phase 1 report mentioned this bug but didn't log it. It is logged here because every bug gets an entry.
+- **Symptom:** writing an entry whose name was 255 bytes, the longest the `DiskStore` contract allows, failed with `ENAMETOOLONG` (`File name too long (os error 63)` on macOS).
+- **Root cause:** the temp name was `{name}.{pid}.{seq}`: the entry's name plus a suffix, which went past the 255-byte limit.
+- **Fix (uncommitted):** temp names are `tmp/{seq:016x}.tmp`, a fixed length that doesn't depend on the entry name. The directory lock makes this process the only writer in `tmp/`, so the pid isn't needed.
+- **Invariant:** the `DiskStore` name rule (1–255 bytes) is fully supported by every implementation.
+
+### B-11. The GC age rule, as specified, doesn't protect a replica reading compaction inputs
+
+- **Found by:** design review while writing docs/design.md §9.3 (M3c, read replicas). Never in code: GC (M3d) isn't implemented yet. No seed.
+- **Symptom (on paper):** under CLAUDE.md §4.9, an object may be deleted when no retained manifest references it and `store_now − object.LastModified > grace + 1 s`. Take an SST written an hour ago. A compaction drops it in manifest `u`; a few quick flushes push `u−1` out of the `gc_manifest_retention` window; GC runs. The SST is unreferenced and an hour old, so it is deleted, while a replica that last polled one second before `u` committed still holds `u−1` and reads it. The replica's reads then fail with `NotFound` well within the grace period.
+- **Root cause:** the rule measures the age of the **object**, but what a reader on an older manifest needs is time since the object became **unreferenced**. These are the same only for objects that were never referenced (orphans). Retention by manifest count doesn't fix it, because versions can advance faster than a replica polls.
+- **Fix (uncommitted, design only):** docs/design.md §9.3 states the requirement for M3d: an SST dropped by manifest `u` may be deleted only once `store_now − LastModified(manifest u) > grace + 1 s`, in addition to the existing rules. That timestamp is still the store's clock, so §5's argument about clock skew carries over. The exact GC rule, its proof and its tests are Phase 4 work. CLAUDE.md §4.9 is not edited yet: the conflict is flagged for the owner.
+- **Invariant:** GC never deletes an object referenced by a manifest a live reader holds, under any clock skew (CLAUDE.md §6.4, structure checker).

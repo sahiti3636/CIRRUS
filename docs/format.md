@@ -138,7 +138,7 @@ Every WAL object and every manifest version is `header (56 bytes) ‖ body`. SST
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 8 | magic, u64 LE: `b"CIRRUSWL"` (WAL) or `b"CIRRUSMF"` (manifest) |
-| 8 | 4 | format_version (u32) = 1 |
+| 8 | 4 | format_version (u32), per kind: WAL = 1, manifest = 2 (see below) |
 | 12 | 1 | role: 1 = writer, 2 = compactor (WAL objects: always 1) |
 | 13 | 3 | reserved, must be zero |
 | 16 | 8 | epoch (u64): the writing role's `writer_epoch` / `compactor_epoch` |
@@ -153,7 +153,17 @@ Every WAL object and every manifest version is `header (56 bytes) ‖ body`. SST
 
 **Decoder checks, in order:** length ≥ 56, magic matches the expected kind (`BadMagic`), header crc, version (`UnsupportedVersion`), role ∈ {1, 2}, reserved bytes zero, token not all-zero. For a whole object it also checks that the body length equals `body_len` and that the body crc matches. Any single bit flip anywhere is detected (proptest).
 
-**Format version.** This header is new: no WAL or manifest object has ever been written in any other layout, so it is specified as part of version 1 rather than as a change to it. Any future change to this layout bumps `FORMAT_VERSION` (CLAUDE.md §7.2).
+**Format version, per kind.** The header layout itself has never changed. Its `format_version` field versions the **body** of its kind, so a change to one kind doesn't strand the others (`ObjectKind::format_version`):
+
+| Kind | Writes | Reads | History |
+|---|---|---|---|
+| WAL | 1 | 1 | — |
+| Manifest | 2 | 1, 2 | v2 (M3b) adds `last_compaction_id`, tag 10 |
+
+- A decoder accepts `min_readable_version..=format_version` for the expected kind and rejects anything else, newer versions included, with `UnsupportedVersion`. Test: `versions_are_per_kind_and_newer_ones_are_rejected`.
+- **Why v2 needed a bump, although adding a proto field is wire-compatible.** A v1 binary would decode a v2 manifest without complaint. It would then drop tag 10 when it re-encoded the manifest on its next commit, and `last_compaction_id` would move backwards. That is the one thing a "monotone" marker must never do (design.md §6, §8.3). Bumping makes old binaries refuse v2 manifests instead.
+- **Reading v1 as v2 is exact.** A v1 manifest decodes with `last_compaction_id = 0`, which is the truth: no v1 binary had a compactor.
+- SSTs don't use this header. Their footer carries `FORMAT_VERSION` (still 1), and the SST format is unchanged.
 
 ---
 
@@ -184,7 +194,13 @@ record = user_key_len (varint) ‖ user_key ‖ seq (u64 LE) ‖ kind (u8: 0 = D
 
 The protobuf is encoded by `prost` from hand-derived message types (no `.proto` codegen). The schema is documented in `crates/format/proto/manifest.proto`, and the structs must match it. **Tags are part of the format: never renumber or reuse a tag, only add.**
 
-**Frozen by golden fixtures.** `crates/format/tests/fixtures/{manifest_v1,wal_v1}.bin` were produced by `gen_fixtures.py`, an independent Python encoder written from this document, not from the Rust code. The tests `golden_manifest_encoding_is_frozen`, `golden_manifest_fixture_still_decodes` and `golden_wal_encoding_is_frozen` require a byte-for-byte match, and that the v1 bytes still decode. Never regenerate a v1 fixture: a deliberate format change bumps `FORMAT_VERSION` and adds new fixtures.
+**Frozen by golden fixtures.** The files `crates/format/tests/fixtures/{manifest_v1,manifest_v2,wal_v1}.bin` were produced by `gen_fixtures.py`, an independent Python encoder written from this document, not from the Rust code. The tests that pin them:
+- `golden_manifest_encoding_is_frozen`: today's encoder must produce `manifest_v2.bin` byte for byte;
+- `golden_manifest_fixtures_still_decode`: both manifest versions must still decode;
+- `v1_fixture_is_v2_without_the_marker`: the v1 and v2 manifests differ only in the header version and tag 10;
+- `golden_wal_encoding_is_frozen`.
+
+Never change a committed fixture. A deliberate format change bumps the kind's version and adds a new fixture. Re-running the generator rewrites the old files with identical bytes (checked when v2 was added).
 
 ```
 message Manifest {
@@ -197,6 +213,7 @@ message Manifest {
   uint64 next_seq            = 7;
   // tag 8 reserved: checkpoints (stretch goal)
   uint64 flushed_seq         = 9;   // every seq <= this is in an SST; only grows
+  uint64 last_compaction_id  = 10;  // v2: id of the newest compaction job reflected; only grows
 }
 message SstInfo {
   bytes  id          = 1;   // 16 bytes, big-endian u128
@@ -210,7 +227,9 @@ message SstInfo {
 message SortedRun { uint64 id = 1; repeated SstInfo ssts = 2; }
 ```
 
-`format_version` (CLAUDE.md §4.5) lives in the object header, not in the protobuf.
+`format_version` (CLAUDE.md §4.5) lives in the object header, not in the protobuf. Manifest bodies are version 2; version 1 is the same message without tag 10.
+
+**`last_compaction_id`** (v2). It holds the id of the newest compaction job this manifest reflects, and 0 means none. Only compactor commits change it: each sets it to its own job id, which is `base.last_compaction_id + 1` when the job is planned. So it only grows, and a retried compaction tests "already applied" against it (design.md §8.3). Sorted runs a compaction creates take the job id as their run id.
 
 **Decoder validation** (any failure is corruption):
 
@@ -250,8 +269,14 @@ An entry is served only if all of these hold:
 
 So torn writes (truncated files), bit flips, and a file read under the wrong name are all rejected. The cache drops a rejected entry and refetches the block from the object store. The `len` check makes rejecting a torn file certain, not just probable. Without it, a truncated file would be rejected only because its last 4 bytes are unlikely to be the crc of the rest, a 2⁻³² chance of slipping through.
 
+**Versioning.** An entry whose `version` isn't the current one, even an intact one with a valid crc (for example, left by an older or newer binary sharing the directory), is a **cache miss, never an error**. The cache counts it as `disk_corrupt`, drops it, fetches the block from the store, and writes a current-version entry in its place.
+
 Tests:
 - `entry::tests::any_bit_flip_is_detected` (proptest, single-bit flips anywhere);
-- `rejects_wrong_key_truncation_and_garbage` (every truncation point).
+- `rejects_wrong_key_truncation_and_garbage` (every truncation point);
+- `other_versions_are_rejected_even_with_a_valid_crc` (versions 0, 2, 255);
+- `an_entry_of_another_version_is_a_miss_and_is_rewritten` (`crates/cache/tests/block_cache.rs`: a planted v2 entry is refetched and overwritten with v1).
 
-No golden fixture: a disk cache entry is only ever read by the process that can rewrite it from the store, so a format change costs one cold cache, not data. A version bump must still change `version`, and old entries then fail the version check and are dropped.
+No golden fixture: a disk cache entry is only ever read by the process that can rewrite it from the store, so a format change costs one cold cache, not data. A format change must still bump `version`, so that old entries fail the version check above.
+
+The real-filesystem backend (`LocalDisk`) stores each entry as `entries/<file name>` under its cache directory, written atomically via `tmp/` (design.md §7). That layout isn't a byte format and has no version: the entries inside it carry their own.

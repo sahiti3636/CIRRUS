@@ -1,7 +1,8 @@
-// Cirrus manifest body, FORMAT_VERSION 1. Documentation of the wire schema:
+// Cirrus manifest body, manifest format version 2 (v1 = the same without
+// tag 10; a v1 manifest decodes with last_compaction_id = 0). Documentation of the wire schema:
 // the Rust code uses hand-derived prost structs (crates/format/src/manifest.rs)
 // that must match this file exactly. The bytes are frozen by
-// tests/fixtures/manifest_v1.bin (see manifest::tests::golden_*).
+// tests/fixtures/manifest_v{1,2}.bin (see manifest::tests::golden_*).
 //
 // Every manifest object is `object header (56 bytes, kind = manifest) ||
 // Manifest` (docs/format.md §Object header, §Manifest).
@@ -23,6 +24,7 @@ message Manifest {
   uint64 next_seq            = 7;  // > every seq in any referenced SST
   reserved 8;                      // checkpoints (stretch goal)
   uint64 flushed_seq         = 9;  // every seq <= this is in an SST; only grows
+  uint64 last_compaction_id  = 10; // v2: newest compaction job reflected; only grows
 }
 
 message SstInfo {

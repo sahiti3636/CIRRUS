@@ -11,6 +11,11 @@ pub enum Error {
     /// compactor) took over. Permanent (CLAUDE.md §4.4).
     #[error("epoch fenced: manifest has epoch {current}, ours is {mine}")]
     EpochFenced { mine: u64, current: u64 },
+    /// A compaction's inputs are no longer where its plan found them (only
+    /// another compactor can move them, and its epoch bump should have fenced
+    /// us first). The job is abandoned; its outputs are orphans for GC.
+    #[error("compaction job {job_id}: inputs changed since it was planned")]
+    CompactionConflict { job_id: u64 },
     /// A manifest commit kept losing CAS races.
     #[error("gave up committing a manifest after {rounds} rebase rounds")]
     ManifestContention { rounds: u32 },

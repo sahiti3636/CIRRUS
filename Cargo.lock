@@ -587,7 +587,11 @@ version = "0.1.0"
 dependencies = [
  "cirrus-bench",
  "cirrus-engine",
+ "cirrus-format",
+ "cirrus-runtime",
  "cirrus-sim",
+ "cirrus-storage",
+ "tokio",
 ]
 
 [[package]]
@@ -652,6 +656,7 @@ dependencies = [
  "aws-smithy-http-client",
  "aws-smithy-runtime-api",
  "bytes",
+ "cirrus-cache",
  "cirrus-format",
  "cirrus-runtime",
  "fs4",

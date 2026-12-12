@@ -2,7 +2,7 @@
 
 This document explains *why* each protocol is safe. CLAUDE.md §4 states the protocols; this file must stay in sync with the code (CLAUDE.md §7.1). Each section is marked **implemented** or **planned**.
 
-Status: M1. The format layer and the in-memory LSM pieces exist. Every protocol below (fencing, CAS, recovery, compaction commit, GC) is **planned** and not yet implemented.
+Status: M3c. Fencing, manifest CAS, recovery, the block cache, compaction and read replicas are implemented. GC (M3d) is still **planned**. Each section's heading says which.
 
 ---
 
@@ -231,7 +231,7 @@ The result is a duplicate reference, and GC could later delete the SST while the
 |---|---|---|
 | writer flush | `flushed_seq ≥ memtable.max_seq` | Only writer flushes advance `flushed_seq`, oldest memtable first, one at a time. Seqs strictly increase, and a new writer's seqs start above everything it replayed (§6.1). Compaction never touches it. |
 | writer epoch bump | none needed | It never reports `AlreadyApplied`: it always bumps relative to the base. A retried open after an unknown outcome bumps again; epochs needn't be dense. |
-| compactor commit (M3) | `last_compaction_id ≥ job id` | Planned for M3: a manifest field that only the compactor advances, with one increasing job id per compaction. It must *not* be "are my output SSTs present" (a later compaction can merge them away), nor "are my inputs gone" (inputs leave for other reasons too). |
+| compactor commit (M3b, §8.3) | `last_compaction_id ≥ job id` | Manifest field (format v2) that only compactor commits advance. Each sets it to its job id, and job ids are `base.last_compaction_id + 1`. It is *not* "are my output SSTs present" (a later compaction can merge them away), nor "are my inputs gone" (inputs leave for other reasons too). Test: `compactor_retry_after_writer_flush_does_nothing`. |
 
 `replay_after_wal_id` is **not** usable as the flush marker. Two consecutive flushes can legitimately target the same value, when the second memtable's records are all still in the open WAL batch. (Test: `flush_retry_after_compaction_moved_the_sst_does_nothing`.)
 
@@ -298,7 +298,8 @@ Code: `crates/cache/`. Tests: `crates/cache/tests/block_cache.rs`, plus two engi
 - The first reader registers a flight and leads; later readers wait on it (`singleflight_joins`).
 - The leader does the disk lookup *and* the store read, so a burst of misses costs one disk read or one GET, never N.
 - "Memory hit, join a flight, or lead" is **one decision under the flights lock**. The leader fills memory *before* removing its flight (also under that lock), so a new reader sees either the flight or the block, never neither.
-  - The first version checked memory lock-free and then re-checked it in the leader. That left a window, between a reader's miss and its taking the flight, in which a just-finished leader caused a second fetch. The re-check could only be reached in a multi-threaded race, so no deterministic test could exercise it, and cargo-mutants flagged it as surviving. The single locked decision closes the window, and every branch of it is tested.
+  - The first version checked memory lock-free, then took the flights lock, and had each new leader re-check memory. The re-check did prevent a second fetch. But it was only reachable when another thread landed in the gap between the two lock sections, so no deterministic test could exercise it, and cargo-mutants showed a mutant of it surviving (bugs.md B-8, corrected). The single locked decision removes the gap, and every branch of it is tested deterministically.
+  - **No single-threaded schedule can reach that kind of gap,** the M4 simulator's included: there is no `.await` inside it, and a cooperative scheduler only switches tasks at an `.await`. The guard against reintroducing it is therefore a real-thread stress test, `b8_concurrent_misses_on_one_block_cost_one_fetch_memory_only`, which lives in `cirrus-storage`'s exempt `local_disk.rs`. It was checked by putting the gap back (it failed 3 of 3 runs).
   - Lock order is flights → memory, and no lock is held across an `.await`.
 - A store error goes to every waiter and is not cached; the next read retries.
 - If the leader's future is dropped mid-fetch (cancellation, or a crash in the simulator), a guard marks the flight abandoned and wakes the waiters. One of them leads a new fetch, so waiters can't hang (`a_cancelled_leader_hands_over_to_a_waiter`).
@@ -322,9 +323,210 @@ Code: `crates/cache/`. Tests: `crates/cache/tests/block_cache.rs`, plus two engi
   - bit flips on read;
   - read errors.
 
-**Open: the real-filesystem `DiskStore`.** It isn't written yet. It needs real I/O, and CLAUDE.md §5 makes `cirrus-cache` fully restricted with no exemption. Options:
-- an exempt module in `cirrus-storage` (already the home of the real-I/O adapters), with the trait moved down to `cirrus-runtime` next to `ReadAt` so storage can implement it;
-- a new exemption in `cirrus-cache`.
+**The trait and its implementations.** `DiskStore` lives in `cirrus-runtime`, next to `ReadAt`, so `cirrus-cache` (restricted) and `cirrus-storage` (home of the real-I/O exemptions) can both use it without depending on each other. Names are 1–255 bytes of `[A-Za-z0-9._-]`, not starting with `.`, which keeps every name a plain file. One contract suite, `cirrus_runtime::disk_store_contract_tests!` (feature `test-util`), runs against both implementations. Fault injection is `SimDisk`-only.
+- `SimDisk` (`cirrus-cache`): deterministic, in memory, injects the faults above.
+- `LocalDisk` (`cirrus-storage/src/local_disk.rs`, exempt module, CLAUDE.md §5): a real directory, the production backend.
 
-This is the owner's decision. Until then, a disk tier exists only in tests and the simulator.
+**`LocalDisk`.** The directory layout:
+
+```text
+LOCK      flock, held for the life of the LocalDisk
+entries/  one file per name; only complete, fsynced files appear here
+tmp/      writes in progress
+```
+
+- **Atomic entries.** A write goes to `tmp/{seq:016x}.tmp` (opened `create_new`). The file is written, fsynced, and renamed over `entries/<name>`, and then `entries/` itself is fsynced. A reader sees the old file or the new one, never a mix. A crash leaves at most a file in `tmp/`. If any step fails, the temp file is removed and the cache treats the error as a failed write (unindexed, `disk_write_errors`). ENOSPC maps to `DiskError::NoSpace`.
+- **One owner per directory.** `open` takes a non-blocking exclusive flock on `LOCK` and fails if another `LocalDisk`, in this process or another, holds it. Single ownership is what makes the next point safe, and it also means a temp name needs no pid.
+- **Restart.** `open` deletes everything in `tmp/` (garbage from a crashed write) and fsyncs it. `BlockCache::with_disk` then rebuilds the LRU index from `list`, and evicts down to the configured limit if it is lower than before. Tests check the bytes actually on disk against that limit.
+- **Why atomicity isn't what keeps readers safe.** The cache still verifies every entry (crc, magic, version, key, length) and treats anything wrong as a miss. Atomic rename only means that on a healthy disk, correct entries aren't thrown away after a crash. A disk that lies about fsync or flips bits costs a refetch, never a wrong answer.
+- **Blocking I/O.** The work happens synchronously inside the returned future, like `LocalFs`. That is fine for the single-threaded executors used so far. A production runtime that shouldn't block its workers needs an offloading wrapper, or the `io_uring` stretch goal. That decision is deferred to the benchmarks (M6).
+- **Tests** (`local_disk::tests`):
+  - the shared contract;
+  - temp cleanup on open;
+  - lock exclusivity;
+  - name validation, including a 255-byte name, to show temp names stay within the OS limit;
+  - I/O error mapping;
+  - 8 real threads writing, reading and removing three names, never seeing a partial file;
+  - `BlockCache` over `LocalDisk`: restart gives disk hits, a lower limit deletes down to it, a planted half-written temp file is ignored;
+  - the B-8 single-flight stress test above.
+
+## 8. Compaction (implemented, M3b: `cirrus_engine::compactor`, binary `cirrus-compactor`)
+
+Code: `crates/engine/src/compactor.rs`. Tests:
+- unit tests in that file (policy, commit edit);
+- `crates/engine/tests/compaction.rs` (interleavings, crash points, fencing, property test);
+- `crates/cli/tests/compactor_bin.rs` (the binary, end to end).
+
+The compactor is a separate process with its own `compactor_epoch` (CLAUDE.md §4.8). A **job** goes pick → merge → upload outputs → manifest CAS. The writer keeps running throughout.
+
+### 8.1 Which SSTs a job may merge
+
+**The read order is the contract.** `get` returns the first match it finds, in this order: memtables, then L0 newest → oldest, then sorted runs newest → oldest. So reads are correct exactly when this invariant holds:
+
+> **(R)** For any user key, if version *a* is newer than version *b* (higher seq), then *a*'s source comes no later than *b*'s source in the read order.
+
+Flushes keep (R) true. Memtables are flushed oldest first, and each flush is *prepended* to L0. So L0 is ordered by seq, and everything in L0 is newer than everything in the runs.
+
+**A job's inputs must be a contiguous segment of the read order that ends at the L0/run boundary or spans it.** Concretely: **the oldest contiguous L0 SSTs** (`pick` takes all of L0 at pick time, which is that suffix) **plus a prefix of the sorted runs** (the newest ones). The output becomes the newest sorted run. That is exactly the position the segment occupied, just below the L0 SSTs flushed after the pick.
+
+Why this is safe:
+- Replacing a contiguous segment of the read order by one source in the same place leaves every relative order with the sources outside it unchanged.
+- Inside the output there is at most one version per user key.
+- So (R) still holds.
+
+Any other shape breaks (R). Each of these was injected as a mutation, and the property test caught all three (§8.7):
+- **Merging the newest L0 SSTs while older ones stay in L0.** The output, a run, sits below the older L0 SSTs, so an older L0 version is read before a newer version in the output.
+- **Merging an older run but not a newer one.** The output, placed first among the runs, puts that older run's data above the newer run.
+- **Placing the output below runs it should sit above.**
+
+`apply` also refuses to commit unless the inputs are still exactly the L0 suffix and the run prefix (`CompactionConflict`), so a wrong plan can't be committed silently.
+
+*Alternative not chosen:* `get` could compare seqs across every level and drop the ordering rule. The cost is that every point read would read every level, instead of stopping at the first match. That means one GET per level on cache misses, which is the cost this engine exists to avoid.
+
+### 8.2 Size-tiered policy (`CompactionPolicy`)
+
+The strategy is size-tiered sorted runs, not leveled. It rewrites data fewer times, and on object storage every rewrite is paid for in PUTs and GETs (CLAUDE.md §4.8).
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `l0_trigger` | 4 | Start a job when L0 has at least this many SSTs (values below 1 act as 1). |
+| `size_ratio` | 2 | Walking the runs newest first, a run joins the job while its size is ≤ `size_ratio` × the bytes already in the job. Similar sizes merge, so run sizes grow geometrically and there are O(log(data ÷ flush size)) runs. 0 never pulls a run in unless forced. |
+| `max_sorted_runs` | 8 | After the job, at most this many runs remain; runs are forced in, newest first, until that holds (values below 1 act as 1). This also triggers a job with no L0 when there are too many runs. |
+| `target_sst_bytes` | 64 MiB | Output runs are split into SSTs of about this size, at user-key boundaries, so the SSTs in a run never overlap. |
+
+**Why these defaults:**
+- A trigger of 4 bounds point-read fan-out in L0 at 4 extra bloom checks, while batching L0 SSTs into one rewrite.
+- A ratio of 2 is the usual tiered choice: each byte is rewritten about log₃(total ÷ flush) times.
+- 8 runs keeps worst-case read fan-out small.
+- 64 MiB matches `memtable_bytes`.
+
+All four are flags on `cirrus-compactor`. M6 will measure them against cost per million ops.
+
+**Merging.** `MergingIterator` merges the inputs. Internal-key order yields each user key's newest version first. The job keeps that one version and drops the rest (§8.4). A tombstone is dropped only if the job includes the bottom-most run, or no runs exist (`Plan::drop_tombstones`), because only then is nothing older than the inputs left to resurrect.
+
+### 8.3 Commit, rebase and retries
+
+**The job id** is `last_compaction_id + 1` of the manifest the job was picked from. The output run takes the job id as its run id.
+
+The commit is a CAS through `manifest::commit`, like every commit (§6), with the edit `compactor::apply(base, epoch, job_id, plan, output)`, which checks, in this order:
+1. **Epoch:** `base.compactor_epoch ≠ mine` → `EpochFenced`, which is permanent: stop.
+2. **Marker:** `base.last_compaction_id ≥ job_id` → `AlreadyApplied`, and nothing is written.
+3. **Inputs:** they must still be the last L0 SSTs and the first runs, by id; otherwise `CompactionConflict`, and the job is abandoned with its outputs as orphans.
+4. **Edit:** remove those L0 SSTs, replace those runs with the output run (or with nothing, if every entry was a dropped tombstone), and set `last_compaction_id = job_id`. `next_seq`, `flushed_seq` and `replay_after_wal_id` are untouched.
+
+**Why rebasing over the writer is safe.** Each side's edit touches fields the other doesn't, and each applies to whatever base the CAS finally lands on:
+- A writer flush only *prepends* to L0 and advances `replay_after_wal_id`, `next_seq` and `flushed_seq`. So after any number of flushes, our inputs are still the L0 suffix, and the flushes' SSTs survive our edit.
+- The compactor's edit only changes the L0 suffix, the run prefix and `last_compaction_id`. So the writer's rebased flush keeps our run.
+- A writer epoch bump copies the base, compactor fields included.
+
+Tests:
+- `writer_flush_between_compactor_read_and_commit`: the compactor loses the CAS, rebases, and keeps the new L0 SST;
+- `compactor_commit_between_writer_flush_read_and_commit`: the writer loses, rebases, and keeps the run;
+- `apply_replaces_the_inputs_and_keeps_newer_l0` (unit).
+
+**Why epoch before marker.** Consider a zombie compactor holding a pending job *j* whose commit never landed. A new compactor bumps the epoch and commits its own job, also numbered *j*, because it planned from the same marker. If the marker were checked first, the zombie would see `last_compaction_id ≥ j`, report `AlreadyApplied` (success) for a job that never ran, and carry on as if it still owned compaction. With the epoch checked first, it stops with `EpochFenced`. Test: `a_stale_compactors_pending_job_is_epoch_fenced`, which covers exactly this case.
+
+**Unknown outcomes.**
+- Inside one commit call, an ambiguous PUT is resolved by the header token (§4.1 I3): `ambiguous_compaction_commit_is_resolved_by_token`.
+- If the call fails with a store error or contention, the outcome is unknown. The job, with its uploaded outputs, is kept as *pending*, and the next `compact()` retries that exact commit. The marker then answers "already applied" if the earlier attempt landed: `compactor_retry_after_writer_flush_does_nothing`, where a writer flush lands in between, so presence checks on the base would be meaningless.
+- If the process dies instead, the next compactor picks from the newest manifest, whose marker already reflects the landed job: `crash_after_an_ambiguous_commit_is_resolved_by_the_marker`.
+
+**Job ids after a crash before commit.** The next compactor plans from the same marker, so it reuses the crashed job's id. That is safe: the crashed job never committed, and its process is fenced by the new epoch.
+
+**The writer's view.** The writer keeps reading its own manifest until its next flush commit rebases, or until `Db::refresh_manifest` adopts a newer one (which fails with `EpochFenced` if a newer writer took over). Reading a stale manifest is correct: the input SSTs it references still exist. **GC (M3d) must keep a replaced input SST for the whole grace period** (CLAUDE.md §4.9), because the writer and the read replicas (§9) may still be reading it.
+
+### 8.4 Shadowed versions and snapshots
+
+**Assumption (revisit if snapshots or checkpoints are added):** no reader ever reads at a snapshot older than "now". `Db::get` and `Db::scan` read at `MAX_SEQ`, and there is no snapshot API. So a job keeps only the newest version of each user key, plus that version's tombstone when it can't be dropped (§8.2). Versions it hides are unreachable and are dropped.
+
+Snapshots, or the checkpoint stretch goal, would need jobs to keep, for each live snapshot, the newest version at or below it. The manifest's reserved tag 8 is where checkpoints would record the seqs to keep.
+
+### 8.5 Crash points
+
+| Crash after | State in the store | Next compactor |
+|---|---|---|
+| reading the manifest / merging | nothing new | picks again |
+| uploading some or all outputs, before the commit | orphan SSTs, referenced by no manifest | bumps the epoch, picks the same inputs, writes new outputs; the orphans are GC's (M3d). Test: `crash_after_outputs_before_commit_leaves_orphans_and_the_next_job_works` |
+| the commit applied, response lost | committed manifest | sees the marker; picks only new work |
+| the commit, before the writer noticed | committed manifest | (nothing to do; the writer rebases or refreshes) |
+
+No crash point can lose data. A job never deletes anything: inputs stay in the store until GC, and a manifest either references the inputs or the complete output run, never a partial one.
+
+### 8.6 The process
+
+`cirrus-compactor --store local:PATH | s3:BUCKET [--root P] [--once] [--interval-ms N] [policy flags]`:
+- `s3:` requires building `cirrus-cli` with `--features s3`, which keeps the AWS SDK out of default builds.
+- On start it opens (`compactor_epoch + 1`) and then loops on `compact()`. After `Nothing` it sleeps; on a transient error it logs and retries the pending job next round.
+- `EpochFenced` exits 1: a newer compactor owns the database. Bad usage exits 64.
+- The binary only supplies the real store, wall clock, tokio timers and an OS-seeded `Rng`. Everything else is the deterministic engine code.
+
+### 8.7 Tests
+
+- **Property test.** `reads_match_the_model_under_any_interleaving` (proptest default 256 cases, or `PROPTEST_CASES`; policy randomized per case) runs random puts, deletes, flushes, compactions, manifest refreshes and writer/compactor restarts.
+  - After every step, every `get` plus a full scan and a range scan must match a `BTreeMap` of acknowledged writes.
+  - After every compaction, a freshly opened writer reading the compacted manifest must match too.
+  - At the end, structure is checked: runs don't overlap, and every referenced SST opens.
+- **How the property test was checked.** Three wrong SST choices were injected, each with `apply`'s input check relaxed to a presence check, so only the model could notice: output below older runs; newest L0 instead of oldest; skipping the newest run. The test failed for each, at 1000 cases and in 3 of 3 runs at the default 128. The control (relaxed check, correct choice) passed. The shrunk counterexamples are kept in `crates/engine/tests/compaction.proptest-regressions` and replayed on every run.
+- **Tombstones.** `a_tombstone_survives_while_an_older_version_sits_in_an_unmerged_run` shows the tombstone is kept while run 1 holds the old value, then dropped by a job that reaches the bottom.
+
+## 9. Read replicas (implemented, M3c: `cirrus_engine::replica`, binary `cirrus-reader`)
+
+A replica is a read-only process that follows the database by polling the manifest. Any number can run; they don't know about each other, the writer or the compactor, and nothing in the store records them.
+
+### 9.1 What a replica reads
+
+- **Only SSTs** referenced by the manifest it holds, in the writer's read order minus the memtables: L0 newest first, then sorted runs newest first, first match wins (§8.1). It shares that code with `Db` (`read.rs`).
+- **No WAL tailing** (the MVP; tailing is a stretch goal). A write becomes visible on a replica once the writer's flush commits it to a manifest **and** the replica has refreshed. A replica is therefore a consistent snapshot of the database as of some committed manifest, never a mix of two.
+- `Replica::open` loads the newest manifest (or the empty one, version 0, if there is none yet) and opens its SSTs. `refresh` repeats that; `follow` calls `refresh` every `manifest_poll_interval` through the injected `Sleep`.
+
+### 9.2 The version never goes backwards
+
+**Rule:** a refresh adopts a manifest only if its version is **strictly higher** than the one held, and that decision is made again **under the lock that swaps it in**.
+
+**Why both checks are needed.**
+- *Before loading SSTs:* a LIST that lags, or a GET that returns an older object, shows a version ≤ the held one. Without the check the replica would swap in the older manifest and serve older data than it already served. It returns `Refresh::Stale { held, seen }` instead and changes nothing.
+- *Under the lock:* two refreshes can run concurrently (e.g. `follow` and a caller's explicit `refresh`). Opening SSTs is slow, so the one that loaded `v5` can finish after the one that loaded `v6`. Without the second check it would replace `v6` with `v5`. With it, the slower one returns `Stale` too.
+
+Manifest objects are immutable and their versions are dense, so "higher version" means "newer state": everything a newer manifest drops was compacted into something it adds (§8.1). The version check is all a replica needs; it doesn't compare contents. A GET whose body carries a different version than its key is rejected (`ManifestMismatch`) and nothing changes.
+
+**Errors are not fatal.** A refresh that fails (store unavailable after retries, a corrupt object) leaves the held manifest in place. `follow` reports the error to its callback and polls again after the interval.
+
+### 9.3 Serving while loading, and the dependency on GC
+
+`refresh` opens the next manifest's SSTs (footer, index and bloom: one tail read each, §4.6 of CLAUDE.md) **before** taking the lock, so reads keep running against the held manifest during the load, and the swap itself is a pointer change. Readers for SSTs the new manifest no longer references are then dropped from the replica's set; reads already in flight keep theirs alive (`Arc`). If two refreshes interleave, one can drop a reader the other just opened; that reader is reopened on demand at the cost of one tail read, so it never affects results.
+
+**This depends on GC (M3d) honouring a grace period, measured from the right moment.** A replica on manifest `v` reads the SSTs `v` references. After a compaction commits `v+1`, its inputs are garbage as far as the newest manifest is concerned, but a replica that hasn't refreshed yet still reads them. Nothing in the store tells GC about replicas, so the protection must be time-based, on the store's clock (§5).
+
+**What GC must guarantee (requirement on M3d).** An SST that manifest `u` stopped referencing (it is in `u−1` but not in `u`) may be deleted only once **manifest `u` itself** is older than `gc_grace_period + 1 s` by the store clock, i.e. `store_now − LastModified(manifest u) > grace + 1 s`. Then:
+
+- A replica that refreshes successfully at least once per `gc_grace_period` holds, at any moment, a manifest that was the newest less than `grace` ago. Every SST it references was dropped, if at all, by a manifest younger than `grace`, so none is deleted. The default `manifest_poll_interval` of 1 s against the default grace of 10 min leaves a margin of about 600 polls.
+- **The object's own age is not enough** (B-11). CLAUDE.md §4.9 states the age rule as `store_now − object.LastModified`. That protects *fresh* objects (an orphan SST whose manifest commit is still in flight), but a compaction input is usually old already: an SST written an hour ago and compacted away now is older than `grace` the moment it is dropped. Under the object-age rule alone it could be deleted as soon as it leaves the `gc_manifest_retention` window, while a replica that polled one second earlier is still reading it. Retention by manifest **count** doesn't bound this either: a burst of flushes can move the window in less time than a poll interval. M3d must therefore apply **both** ages: the object's (for orphans) and the dropping manifest's (for everything a retained or recent manifest referenced). This conflicts with the letter of CLAUDE.md §4.9 and is flagged for the owner; Phase 4 designs the exact rule.
+
+**A replica that can't refresh for longer than the grace period** (a long partition, a paused process) may find its SSTs gone. Its reads then fail with a store error (`NotFound`); they never return wrong data, because SSTs are immutable and a missing object can't be confused with an empty one. Cached blocks of a deleted SST are still the right bytes for the manifest held. The next successful refresh fixes it. Test: `a_replica_on_an_old_manifest_needs_the_compacted_inputs` deletes compaction inputs early (what a GC without the grace period would do) and shows exactly that.
+
+Not done in the MVP: a replica doesn't measure its own staleness against the grace period (that would need a clock decision like §5's). Operators should alert on repeated refresh errors from `cirrus-reader`.
+
+### 9.4 A replica never writes
+
+A replica only issues LIST, GET and ranged GETs. It never writes a WAL object, a manifest or an SST, and it never bumps an epoch, so it can't fence or disturb the writer or the compactor. Its in-memory block cache is its own; with a shared `BlockCache`, only cache-tier files are written, never the object store.
+
+Test: `a_replica_never_writes` runs open, refresh, follow, get and scan through a spy store that counts every write while the writer flushes and the compactor compacts; the count must stay 0, and the spy must have seen reads.
+
+### 9.5 The process
+
+`cirrus-reader --store local:PATH | s3:BUCKET [--root P] (--get KEY | --scan [--start K] [--end K] | --follow [--poll-ms N])`:
+- `--get` prints the value and exits 0, or exits 1 if the key is absent.
+- `--scan` prints one `key<TAB>value` line per entry.
+- `--follow` polls forever and prints each manifest advance and each refresh error.
+- Bad usage exits 64; a store error exits 1.
+- Like `cirrus-compactor` (§8.6), the binary supplies only the real store, clock and timers.
+
+### 9.6 Tests
+
+`crates/engine/tests/replica.rs`:
+- **Monotone version.** `the_version_never_goes_backwards_when_a_list_lags` (LIST hides newer manifests), `a_get_that_returns_another_manifest_is_rejected_and_nothing_changes` (GET returns another version's body), `a_refresh_overtaken_by_a_newer_one_does_not_go_back` (the slow refresh is held on a gate while a fast one adopts a newer manifest).
+- **Serving while loading.** `a_replica_keeps_serving_while_it_loads_the_next_manifest`: with the load of the new SST held on a gate, `get` and `scan` answer from the old manifest.
+- **Polling.** `follow_polls_every_interval_and_reports_every_outcome` records every sleep: one poll interval between refreshes, and a failed refresh is reported and followed by the next poll.
+- **Never writes.** `a_replica_never_writes`, above.
+- **Property test.** `replica_reads_match_the_manifest_it_holds_and_never_go_back`: random puts, deletes, flushes, compactions and refreshes; after every step each replica read must match a model of the writes flushed as of the manifest it holds, and its version must never decrease.
 
