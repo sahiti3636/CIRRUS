@@ -132,13 +132,14 @@ pub(crate) async fn sources(set: &SstSet, ids: &[SstId]) -> Result<Vec<Source>, 
 }
 
 /// Every visible `(key, value)` with `start <= key < end` over `children`
-/// (given newest first).
+/// (given newest first), ignoring versions with seq above `snapshot`.
 pub(crate) async fn range(
     children: Vec<Source>,
     start: &[u8],
     end: Option<&[u8]>,
+    snapshot: u64,
 ) -> Result<Vec<(Bytes, Bytes)>, Error> {
-    let mut it = VisibleIter::new(MergingIterator::new(children), cirrus_format::key::MAX_SEQ);
+    let mut it = VisibleIter::new(MergingIterator::new(children), snapshot);
     it.seek(start).await?;
     let mut out = Vec::new();
     while let Some((k, v)) = it.current() {

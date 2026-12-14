@@ -25,6 +25,7 @@ use cirrus_format::{
     InternalKey, Manifest, SortedRun, SstId, SstInfo, SstIter, SstMeta, SstReader,
     SstReaderOptions, SstWriter, SstWriterOptions, ValueKind,
 };
+use cirrus_runtime::Timestamp;
 use cirrus_storage::{ObjectReader, ObjectStore, PutMode};
 use std::sync::Arc;
 
@@ -72,6 +73,11 @@ pub struct CompactorOptions {
     pub retry: RetryPolicy,
     /// Rebase rounds per manifest commit before giving up.
     pub max_commit_rounds: u32,
+    /// A job commits only if its first output upload started less than this
+    /// long ago (by this process's clock); otherwise it is abandoned and
+    /// re-planned. Must be well below GC's grace period (docs/design.md
+    /// §10.4). Jobs whose uploads take longer never commit: raise both.
+    pub commit_deadline: std::time::Duration,
 }
 
 impl Default for CompactorOptions {
@@ -86,6 +92,7 @@ impl Default for CompactorOptions {
                 backoff: std::time::Duration::from_millis(10),
             },
             max_commit_rounds: 32,
+            commit_deadline: crate::db::DEFAULT_COMMIT_DEADLINE,
         }
     }
 }
@@ -220,6 +227,20 @@ struct Pending {
     job_id: u64,
     plan: Plan,
     output: Option<SortedRun>,
+    /// Process time the first output upload started; `None` if no outputs.
+    started: Option<Timestamp>,
+}
+
+impl Pending {
+    /// How long ago the outputs were started, if that's past `deadline`.
+    fn expired(
+        &self,
+        now: Timestamp,
+        deadline: std::time::Duration,
+    ) -> Option<std::time::Duration> {
+        let elapsed = now.saturating_duration_since(self.started?);
+        (elapsed > deadline).then_some(elapsed)
+    }
 }
 
 pub struct Compactor {
@@ -288,7 +309,13 @@ impl Compactor {
     pub async fn compact(&self) -> Result<Compaction, Error> {
         let pending = self.pending().take();
         if let Some(p) = pending {
-            return self.commit_job(p).await;
+            // A job too old to commit is dropped and planned afresh. If its
+            // commit did land, the marker makes the new plan skip it.
+            if p.expired(self.env.clock.now(), self.opts.commit_deadline)
+                .is_none()
+            {
+                return self.commit_job(p).await;
+            }
         }
         let io = self.io();
         let Some(m) = load_latest(&io, &self.opts.root).await? else {
@@ -304,12 +331,13 @@ impl Compactor {
             return Ok(Compaction::Nothing);
         };
         let job_id = m.last_compaction_id + 1;
-        let ssts = self.merge(&plan).await?;
+        let (ssts, started) = self.merge(&plan).await?;
         let output = (!ssts.is_empty()).then_some(SortedRun { id: job_id, ssts });
         self.commit_job(Pending {
             job_id,
             plan,
             output,
+            started,
         })
         .await
     }
@@ -328,6 +356,15 @@ impl Compactor {
             |b| {
                 let e = apply(b, self.epoch, job.job_id, &job.plan, job.output.as_ref())?;
                 already = matches!(e, Edit::AlreadyApplied);
+                // Checked before every attempt, rebases included: a commit
+                // must never reference SSTs GC may treat as orphans.
+                if !already {
+                    if let Some(elapsed) =
+                        job.expired(self.env.clock.now(), self.opts.commit_deadline)
+                    {
+                        return Err(Error::CommitDeadline { elapsed });
+                    }
+                }
                 Ok(e)
             },
         )
@@ -353,7 +390,8 @@ impl Compactor {
     /// Merges the plan's inputs into new SSTs and uploads them. Keeps only
     /// the newest version of each user key (no snapshots yet, docs/design.md
     /// §8.4) and drops tombstones only if `plan.drop_tombstones`.
-    async fn merge(&self, plan: &Plan) -> Result<Vec<SstInfo>, Error> {
+    /// Also returns the process time the first upload started.
+    async fn merge(&self, plan: &Plan) -> Result<(Vec<SstInfo>, Option<Timestamp>), Error> {
         let mut children = Vec::new();
         for info in plan.inputs() {
             let object = ObjectReader::new(
@@ -369,6 +407,7 @@ impl Compactor {
         it.seek_to_first().await?;
 
         let mut out = Vec::new();
+        let mut started = None;
         let mut w: Option<SstWriter> = None;
         let mut last_user_key: Option<bytes::Bytes> = None;
         while let Some((k, v)) = it.current() {
@@ -382,6 +421,7 @@ impl Compactor {
                     writer.add(&k, &v)?;
                     if writer.estimated_size() as u64 >= self.opts.policy.target_sst_bytes {
                         if let Some(full) = w.take() {
+                            started.get_or_insert_with(|| self.env.clock.now());
                             out.push(self.upload(full.finish()?).await?);
                         }
                     }
@@ -390,9 +430,10 @@ impl Compactor {
             it.advance().await?;
         }
         if let Some(rest) = w.take() {
+            started.get_or_insert_with(|| self.env.clock.now());
             out.push(self.upload(rest.finish()?).await?);
         }
-        Ok(out)
+        Ok((out, started))
     }
 
     async fn upload(&self, (bytes, meta): (bytes::Bytes, SstMeta)) -> Result<SstInfo, Error> {

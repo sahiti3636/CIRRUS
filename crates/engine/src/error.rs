@@ -25,6 +25,16 @@ pub enum Error {
     /// Opening kept losing the race for the fencing id.
     #[error("gave up claiming a fencing WAL id after {attempts} attempts")]
     FenceContention { attempts: u32 },
+    /// The SSTs a commit would reference were uploaded longer than
+    /// `commit_deadline` ago, so GC may already treat them as orphans
+    /// (docs/design.md §10.4). Nothing was committed; the caller re-uploads
+    /// (flush) or re-plans (compaction). The old uploads are orphans for GC.
+    #[error("outputs uploaded {elapsed:?} ago, past the commit deadline")]
+    CommitDeadline { elapsed: std::time::Duration },
+    /// GC's fencing commit found a newer manifest than the one it analysed,
+    /// so it deleted no SSTs this run (docs/design.md §10.4).
+    #[error("gc: manifest moved from {analysed} to {seen} during the run")]
+    GcRaced { analysed: u64, seen: u64 },
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]

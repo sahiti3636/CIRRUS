@@ -129,6 +129,77 @@ fn bad_usage_exits_64_and_a_bad_store_exits_1() {
     assert_eq!(out.status.code(), Some(1));
 }
 
+/// `--gc` collects the compaction's inputs once they are older than the
+/// grace period, and the data still reads back. Uses a 2 s grace period, so
+/// it sleeps a few seconds (LocalFs stamps `LastModified` with real time).
+#[test]
+fn the_binary_runs_gc_with_the_gc_flag() {
+    let dir = temp_dir("gc");
+    let db = open_db(&dir, 1);
+    for (k, v) in [("a", "1"), ("b", "2"), ("a", "3")] {
+        block_on(db.put(k, v)).expect("put");
+        block_on(db.flush_memtable()).expect("flush");
+    }
+    let ssts = |dir: &TempDir| {
+        use cirrus_storage::ObjectStore;
+        let fs = LocalFs::new(&dir.0).expect("local fs");
+        block_on(fs.list("db/sst/", None)).expect("list").len()
+    };
+    assert_eq!(ssts(&dir), 3);
+    let out = compactor(&dir, &["--root", "db/", "--once", "--l0-trigger", "2"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(ssts(&dir), 4, "inputs are kept until GC");
+
+    std::thread::sleep(Duration::from_millis(4_500));
+    let gc_flags = [
+        "--root",
+        "db/",
+        "--once",
+        "--gc",
+        "--gc-grace-secs",
+        "2",
+        "--commit-deadline-secs",
+        "1",
+        "--gc-retention",
+        "1",
+    ];
+    let out = compactor(&dir, &gc_flags);
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{log}");
+    assert!(log.contains("gc: manifest"), "{log}");
+    assert!(log.contains("deleted 3 SSTs"), "{log}");
+    assert_eq!(ssts(&dir), 1);
+    drop(db);
+    let db = open_db(&dir, 2);
+    assert_eq!(
+        block_on(db.get(b"a")).expect("get").as_deref(),
+        Some(&b"3"[..])
+    );
+    assert_eq!(
+        block_on(db.get(b"b")).expect("get").as_deref(),
+        Some(&b"2"[..])
+    );
+
+    // Bad combinations are usage errors.
+    for bad in [
+        &[
+            "--gc",
+            "--gc-grace-secs",
+            "60",
+            "--commit-deadline-secs",
+            "60",
+        ][..],
+        &["--gc", "--gc-retention", "0"],
+        &["--gc-grace-secs", "600"],
+    ] {
+        assert_eq!(compactor(&dir, bad).status.code(), Some(64), "{bad:?}");
+    }
+}
+
 /// The same, against a live S3 endpoint (the pinned MinIO, CLAUDE.md §8).
 /// `#[ignore]`d like the S3 contract cases: run with
 /// `CIRRUS_TEST_S3_ENDPOINT=http://127.0.0.1:9000 cargo nextest run -p cirrus-cli --features s3 --run-ignored only`.

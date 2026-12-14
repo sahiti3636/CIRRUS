@@ -9,6 +9,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use bytes::Bytes;
 use cirrus_cache::BlockCache;
@@ -17,7 +18,7 @@ use cirrus_format::object::Role;
 use cirrus_format::{
     InternalKey, Manifest, SstId, SstInfo, SstReaderOptions, SstWriterOptions, ValueKind, WalRecord,
 };
-use cirrus_runtime::{Clock, Rng, Sleep};
+use cirrus_runtime::{Clock, Rng, Sleep, Timestamp};
 use cirrus_storage::{ObjectStore, PutMode};
 
 use crate::Error;
@@ -50,7 +51,17 @@ pub struct DbOptions {
     /// one across `Db`s to share its memory and disk budget. `None`: a private
     /// memory-only cache of [`DEFAULT_BLOCK_CACHE_BYTES`].
     pub block_cache: Option<Arc<BlockCache>>,
+    /// A flush commits its SST only if the upload started less than this
+    /// long ago (by this process's clock); otherwise it uploads the memtable
+    /// again under a new id. Must be well below GC's grace period, which
+    /// treats unreferenced SSTs older than that as orphans (docs/design.md
+    /// §10.4). Default 5 min, half the default grace period.
+    pub commit_deadline: Duration,
 }
+
+/// Default [`DbOptions::commit_deadline`] and
+/// `CompactorOptions::commit_deadline`.
+pub const DEFAULT_COMMIT_DEADLINE: Duration = Duration::from_secs(300);
 
 /// Memory budget of the private block cache a `Db` creates when
 /// [`DbOptions::block_cache`] is `None`.
@@ -66,6 +77,7 @@ impl Default for DbOptions {
             memtable_bytes: 64 * 1024 * 1024,
             max_commit_rounds: 32,
             block_cache: None,
+            commit_deadline: DEFAULT_COMMIT_DEADLINE,
         }
     }
 }
@@ -83,8 +95,9 @@ struct Frozen {
     /// memtable's last records, so this is not "this memtable's last WAL id".
     replay_after: u64,
     /// Set once the SST is uploaded, so a flush retried after an unknown
-    /// commit outcome recommits the *same* SST instead of uploading another.
-    uploaded: Option<SstInfo>,
+    /// commit outcome recommits the *same* SST instead of uploading another,
+    /// with the process time the upload started (for `commit_deadline`).
+    uploaded: Option<(SstInfo, Timestamp)>,
 }
 
 struct State {
@@ -93,6 +106,30 @@ struct State {
     /// Oldest first.
     frozen: VecDeque<Frozen>,
     next_seq: u64,
+    /// Every seq `<=` this is durable: in a confirmed WAL object, replayed,
+    /// or in a committed SST. Reads see only these (B-14).
+    durable_seq: u64,
+    /// `(batch, highest seq appended to it)` for WAL batches not yet known
+    /// to be confirmed, oldest first.
+    unconfirmed: VecDeque<(u64, u64)>,
+}
+
+impl State {
+    /// Advances `durable_seq` past every batch `<= durable_batch` and
+    /// returns the snapshot reads use (B-14, docs/design.md §6.4).
+    fn snapshot(&mut self, durable_batch: u64) -> u64 {
+        while let Some(&(batch, seq)) = self.unconfirmed.front() {
+            if batch > durable_batch {
+                break;
+            }
+            self.durable_seq = self.durable_seq.max(seq);
+            self.unconfirmed.pop_front();
+        }
+        // A committed SST is durable even if its WAL batch never confirmed
+        // (the flush doesn't wait for the WAL); every SST seq is <=
+        // flushed_seq, and every memtable seq is above it.
+        self.durable_seq.max(self.manifest.flushed_seq)
+    }
 }
 
 /// What recovery found; returned by [`Db::open`] for tests and logging.
@@ -151,7 +188,8 @@ impl Db {
 
     /// Becomes the active writer and recovers (docs/design.md §6.1):
     /// 1. CAS-commit `writer_epoch + 1` (stale writers can no longer commit);
-    /// 2. fence the WAL above `replay_after_wal_id`;
+    /// 2. fence the WAL above `replay_after_wal_id`, then check that no newer
+    ///    writer bumped the epoch meanwhile (`EpochFenced` if one did, B-15);
     /// 3. replay WAL ids in `(replay_after_wal_id, fence)` into the memtable.
     pub async fn open(env: Env, opts: DbOptions) -> Result<(Db, Recovery), Error> {
         let root = opts.root.clone();
@@ -188,6 +226,25 @@ impl Db {
             opts.wal.clone(),
         )
         .await?;
+
+        // 2b. Still the newest writer? Steps 1 and 2 are separate requests:
+        //     a writer paused between them can fence the WAL after a newer
+        //     writer opened. Without this check it would then acknowledge
+        //     writes it can never flush (its epoch is stale) while the
+        //     newer writer, the one readers trust, misses them (B-15,
+        //     docs/design.md §6.1). Re-read and give up; the newer writer
+        //     is WAL-fenced by us and restarts (liveness, not safety).
+        //     The newest manifest may also carry compactions since step 1.
+        let manifest = match load_latest(&io, &root).await? {
+            Some(m) if m.writer_epoch == epoch => m,
+            Some(m) => {
+                return Err(Error::EpochFenced {
+                    mine: epoch,
+                    current: m.writer_epoch,
+                });
+            }
+            None => manifest,
+        };
 
         // 3. Replay. Everything an earlier writer acknowledged is at an id
         //    below our fence (docs/design.md §4.2), and everything above
@@ -233,6 +290,9 @@ impl Db {
             manifest,
             frozen: VecDeque::new(),
             next_seq,
+            // Everything replayed is durable (it came from the WAL).
+            durable_seq: next_seq - 1,
+            unconfirmed: VecDeque::new(),
         };
         let db = Db {
             env,
@@ -281,8 +341,13 @@ impl Db {
                 key: key.clone(),
                 value: value.clone(),
             }])?;
+            let seq = st.next_seq;
             st.next_seq += 1;
             st.active.insert(key, value);
+            match st.unconfirmed.back_mut() {
+                Some((batch, max)) if *batch == ticket.batch() => *max = seq,
+                _ => st.unconfirmed.push_back((ticket.batch(), seq)),
+            }
             ticket
         };
         if self.wal.needs_flush() {
@@ -294,12 +359,18 @@ impl Db {
     /// Point read of the newest version (CLAUDE.md §4.7): memtables (newest
     /// first), then L0 SSTs (newest first), then sorted runs (newest first;
     /// within a run, binary search by key range). Bloom filters skip SSTs
-    /// that can't hold the key. Sees this writer's not-yet-durable writes
+    /// that can't hold the key.
+    ///
+    /// Sees only durable writes (B-14, docs/design.md §6.4): a write whose
+    /// WAL object isn't confirmed yet may still be lost (crash, fencing), and
+    /// a reader that saw it would have seen a value that later vanishes. A
+    /// write is visible to every reader once `put`/`delete` returned `Ok`
     /// (read-your-writes, CLAUDE.md §6.4).
     pub async fn get(&self, user_key: &[u8]) -> Result<Option<Bytes>, Error> {
-        let snapshot = cirrus_format::key::MAX_SEQ;
+        let durable_batch = self.wal.durable_batch();
         let candidates = {
-            let st = self.lock();
+            let mut st = self.lock();
+            let snapshot = st.snapshot(durable_batch);
             let mems = std::iter::once(&st.active).chain(st.frozen.iter().rev().map(|f| &f.table));
             for m in mems {
                 match m.get(user_key, snapshot) {
@@ -318,25 +389,32 @@ impl Db {
     /// Every visible `(key, value)` with `start <= key < end` (`end: None`:
     /// to the last key), in key order, as of now. Same sources and the same
     /// newest-first order as [`Db::get`]; a tombstone hides older versions.
+    /// Durable writes only, like [`Db::get`].
     pub async fn scan(
         &self,
         start: &[u8],
         end: Option<&[u8]>,
     ) -> Result<Vec<(Bytes, Bytes)>, Error> {
-        let (mems, ids): (Vec<Arc<Memtable>>, Vec<SstId>) = {
-            let st = self.lock();
+        let durable_batch = self.wal.durable_batch();
+        let (mems, ids, snapshot): (Vec<Arc<Memtable>>, Vec<SstId>, u64) = {
+            let mut st = self.lock();
+            let snapshot = st.snapshot(durable_batch);
             let mems = std::iter::once(&st.active)
                 .chain(st.frozen.iter().rev().map(|f| &f.table))
                 .cloned()
                 .collect();
-            (mems, st.manifest.all_ssts().map(|i| i.id).collect())
+            (
+                mems,
+                st.manifest.all_ssts().map(|i| i.id).collect(),
+                snapshot,
+            )
         };
         let mut children: Vec<read::Source> = mems
             .iter()
             .map(|m| SourceIter::Memtable(m.iter()))
             .collect();
         children.extend(read::sources(&self.ssts, &ids).await?);
-        read::range(children, start, end).await
+        read::range(children, start, end, snapshot).await
     }
 
     /// Adopts the newest manifest if it is newer than ours, e.g. after the
@@ -408,9 +486,17 @@ impl Db {
         };
         let io = self.io();
 
-        let info = match uploaded {
-            Some(info) => info, // retry after an unknown commit outcome
-            None => {
+        let now = self.env.clock.now();
+        let fresh = |started: Timestamp| {
+            now.saturating_duration_since(started) <= self.opts.commit_deadline
+        };
+        let (info, started) = match uploaded {
+            // Retry after an unknown commit outcome, while still in time.
+            Some((info, started)) if fresh(started) => (info, started),
+            // Too old to reference (GC may count it as an orphan), or never
+            // uploaded: upload now. If the old commit did land, the marker
+            // check below reports it and the new upload is an orphan.
+            Some(_) | None => {
                 let Some((bytes, meta)) = table.build_sst(self.opts.sst.clone())? else {
                     self.lock().frozen.pop_front();
                     return Ok(MemtableFlush::Nothing);
@@ -419,6 +505,7 @@ impl Db {
                 self.env.rng.fill_bytes(&mut rand);
                 let id = SstId::new(self.env.clock.now().as_millis(), u128::from_le_bytes(rand));
                 let key = sst_key(&self.opts.root, id);
+                let started = self.env.clock.now();
                 // SST ids are unique, so a plain PUT is idempotent under retries.
                 io.retry(|| self.env.store.put(&key, bytes.clone(), PutMode::Overwrite))
                     .await?;
@@ -432,9 +519,9 @@ impl Db {
                     num_entries: meta.num_entries,
                 };
                 if let Some(front) = self.lock().frozen.front_mut() {
-                    front.uploaded = Some(info.clone());
+                    front.uploaded = Some((info.clone(), started));
                 }
-                info
+                (info, started)
             }
         };
         let base = self.lock().manifest.clone();
@@ -460,6 +547,12 @@ impl Db {
                 if b.flushed_seq >= info.max_seq {
                     return Ok(Edit::AlreadyApplied);
                 }
+                // Checked before every attempt, rebases included: a commit
+                // must never reference an SST GC may treat as an orphan.
+                let elapsed = self.env.clock.now().saturating_duration_since(started);
+                if elapsed > self.opts.commit_deadline {
+                    return Err(Error::CommitDeadline { elapsed });
+                }
                 let mut m = b.clone();
                 m.l0.insert(0, info.clone());
                 m.replay_after_wal_id = m.replay_after_wal_id.max(replay_after);
@@ -468,7 +561,18 @@ impl Db {
                 Ok(Edit::Commit(m))
             },
         )
-        .await?;
+        .await;
+        let committed = match committed {
+            Ok(m) => m,
+            Err(e @ Error::CommitDeadline { .. }) => {
+                // Upload again next time (the expired SST is an orphan).
+                if let Some(front) = self.lock().frozen.front_mut() {
+                    front.uploaded = None;
+                }
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
 
         let mut st = self.lock();
         st.manifest = committed.clone();

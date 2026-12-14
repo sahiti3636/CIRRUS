@@ -98,9 +98,14 @@ pub(crate) async fn commit(
         let token = WriteToken::generate(rng);
         let bytes = next.encode(role, header_epoch(role, &next), token);
         let key = manifest_key(root, next.version);
-        match io.create(&key, &bytes, token, ObjectKind::Manifest).await? {
-            Claim::Ours => return Ok(next),
-            Claim::Theirs => {
+        let claim = io.create(&key, &bytes, token, ObjectKind::Manifest).await?;
+        let stale = claim == Claim::Ours && !base_still_exists(io, root, &base).await?;
+        match claim {
+            Claim::Ours if !stale => return Ok(next),
+            // Ours but stale: GC had deleted `next.version`, so our create
+            // re-made an old version that readers ignore (it's not the
+            // newest). Treat it like a lost race (docs/design.md §10.3).
+            Claim::Ours | Claim::Theirs => {
                 // Lost the race for this version: rebase on the newest.
                 base = load_latest(io, root)
                     .await?
@@ -112,6 +117,24 @@ pub(crate) async fn commit(
         }
     }
     Err(Error::ManifestContention { rounds: max_rounds })
+}
+
+/// True unless GC has deleted `base`. GC deletes manifests in ascending
+/// version order and only below a version older than the grace period, so
+/// if our create of `base + 1` succeeded but `base` is gone, `base + 1` had
+/// been deleted before: our object is a re-created old version, not the
+/// newest (docs/design.md §10.3). Version 0 is the empty database: nothing
+/// to check.
+async fn base_still_exists(io: &Io<'_>, root: &str, base: &Manifest) -> Result<bool, Error> {
+    if base.version == 0 {
+        return Ok(true);
+    }
+    let key = manifest_key(root, base.version);
+    match io.retry(|| io.store.head(&key)).await {
+        Ok(_) => Ok(true),
+        Err(cirrus_storage::StoreError::NotFound) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
 #[cfg(test)]

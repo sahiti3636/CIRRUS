@@ -166,13 +166,66 @@ fn reopen_replays_acked_writes_and_bumps_the_epoch() {
     assert_eq!(get(&db, "b").as_deref(), Some("2"));
 }
 
+/// B-14: reads see only durable writes. Before the fix, `get` returned a
+/// write whose WAL object wasn't confirmed; if that write was then lost
+/// (fenced, crash), a reader had seen a value that vanished.
 #[test]
-fn reads_see_unacked_writes_on_the_writer() {
+fn reads_see_a_write_only_once_it_is_durable() {
+    let w = world();
+    let (db, _) = open(&w);
+    put_acked(&db, "a", "0");
+    let mut put = pin!(db.put("a", "1"));
+    assert!(poll(put.as_mut()).is_pending());
+    assert_eq!(get(&db, "a").as_deref(), Some("0"), "not durable yet");
+    let scan = block_on(db.scan(b"", None)).expect("scan");
+    assert_eq!(scan, vec![(Bytes::from("a"), Bytes::from("0"))]);
+    block_on(db.flush_wal()).expect("wal flush");
+    assert_eq!(
+        get(&db, "a").as_deref(),
+        Some("1"),
+        "durable, before the ack is polled"
+    );
+    assert!(matches!(poll(put.as_mut()), Poll::Ready(Ok(()))));
+    assert_eq!(get(&db, "a").as_deref(), Some("1"), "read-your-writes");
+}
+
+/// B-14, the failing case: a fenced writer's unconfirmed write is never
+/// visible, neither before nor after the fence is discovered.
+#[test]
+fn a_fenced_writers_lost_write_is_never_visible() {
+    let w = world();
+    let (a, _) = open(&w);
+    put_acked(&a, "k", "old");
+    let mut put = pin!(a.put("k", "lost"));
+    assert!(poll(put.as_mut()).is_pending());
+    assert_eq!(get(&a, "k").as_deref(), Some("old"));
+    let (b, _) = open(&w); // takes over: fences A's next WAL id
+    assert!(matches!(block_on(a.flush_wal()), Err(Error::Fenced { .. })));
+    assert!(matches!(
+        poll(put.as_mut()),
+        Poll::Ready(Err(Error::Fenced { .. }))
+    ));
+    assert_eq!(get(&a, "k").as_deref(), Some("old"), "never saw `lost`");
+    assert_eq!(get(&b, "k").as_deref(), Some("old"), "and it is lost");
+}
+
+/// A memtable flush commits records whose WAL batch may be unconfirmed;
+/// once in a committed SST they are durable, so reads see them.
+#[test]
+fn records_in_a_committed_sst_are_visible_before_their_wal_confirms() {
     let w = world();
     let (db, _) = open(&w);
     let mut put = pin!(db.put("a", "1"));
     assert!(poll(put.as_mut()).is_pending());
-    assert_eq!(get(&db, "a").as_deref(), Some("1"), "read-your-writes");
+    assert_eq!(get(&db, "a"), None);
+    // Hold the WAL PUT: only the flush (SST + manifest) completes.
+    let wal = w.store.hold(Op::Put, wal_key(ROOT, 2), When::Before);
+    let r = block_on(db.flush_memtable()).expect("flush");
+    assert!(matches!(r, MemtableFlush::Committed { .. }), "{r:?}");
+    assert!(!wal.hit(), "the WAL PUT never ran");
+    assert_eq!(get(&db, "a").as_deref(), Some("1"));
+    let scan = block_on(db.scan(b"", None)).expect("scan");
+    assert_eq!(scan, vec![(Bytes::from("a"), Bytes::from("1"))]);
 }
 
 #[test]
@@ -892,4 +945,41 @@ fn a_restarted_writer_reads_blocks_from_the_disk_cache() {
     assert_eq!(get(&db2, "a").as_deref(), Some("1"));
     assert_eq!(data_block_gets(&w), before, "served from the disk tier");
     assert_eq!(db2.block_cache().stats().disk_hits, 1);
+}
+
+/// B-15: a writer paused between its epoch bump and its WAL fence must not
+/// become the WAL's owner behind a newer writer's back. Before the fix, A
+/// finished opening (epoch 1, WAL fence above B's), acknowledged writes it
+/// could never flush, and B, the writer with the newest epoch, served reads
+/// that missed them.
+#[test]
+fn a_writer_paused_between_epoch_bump_and_wal_fence_gives_up() {
+    let w = world();
+    let gate = w.store.hold(Op::List, "db/wal/", When::Before);
+    let mut a = Box::pin(Db::open(env(&w), opts()));
+    assert!(
+        poll(a.as_mut()).is_pending(),
+        "A paused before its WAL fence"
+    );
+    assert!(gate.hit());
+    let (b, rec) = open(&w);
+    assert_eq!(rec.writer_epoch, 2);
+    put_acked(&b, "k", "from-b");
+    gate.release();
+    match block_on(a) {
+        Err(Error::EpochFenced {
+            mine: 1,
+            current: 2,
+        }) => {}
+        other => panic!("A must give up: {:?}", other.map(|(_, r)| r)),
+    }
+    // A's fence did take B's next WAL id: B finds out on its next write and
+    // stops (liveness); a restarted writer sees everything B acknowledged.
+    let mut put = Box::pin(b.put("k", "lost"));
+    assert!(poll(put.as_mut()).is_pending());
+    assert!(matches!(block_on(b.flush_wal()), Err(Error::Fenced { .. })));
+    drop(put);
+    drop(b);
+    let (c, _) = open(&w);
+    assert_eq!(get(&c, "k").as_deref(), Some("from-b"));
 }

@@ -207,6 +207,6 @@ impl Replica {
     ) -> Result<Vec<(Bytes, Bytes)>, Error> {
         let ids: Vec<SstId> = self.manifest().all_ssts().map(|s| s.id).collect();
         let children = read::sources(&self.ssts, &ids).await?;
-        read::range(children, start, end).await
+        read::range(children, start, end, cirrus_format::key::MAX_SEQ).await
     }
 }

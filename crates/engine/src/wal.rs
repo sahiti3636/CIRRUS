@@ -88,6 +88,14 @@ pub fn parse_wal_id(root: &str, key: &str) -> Option<u64> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Ticket(u64);
 
+impl Ticket {
+    /// The batch number. Batches are sealed and confirmed in order, so a
+    /// batch is durable iff its number is `<= WalWriter::durable_batch()`.
+    pub fn batch(self) -> u64 {
+        self.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlushOutcome {
     /// Nothing buffered and nothing in flight.
@@ -245,6 +253,12 @@ impl WalWriter {
     /// now on lands at WAL id `>= wal_id_of(open_ticket())`.
     pub fn open_ticket(&self) -> Ticket {
         Ticket(self.lock().open_batch)
+    }
+
+    /// Highest batch confirmed durable (0: none yet). Monotone. Every
+    /// ticket with `batch() <=` this is durable (B-14, docs/design.md §6.4).
+    pub fn durable_batch(&self) -> u64 {
+        self.lock().durable_batch
     }
 
     /// `Some(id)` once fenced at `id`.
