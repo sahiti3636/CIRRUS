@@ -1,0 +1,81 @@
+# CI for Cirrus: the full check of CLAUDE.md §7.8 on every push and pull
+# request, plus a weekly deep run (1M simulator seeds, 10 000 proptest
+# cases). Written in Phase 6; not yet enabled by the owner.
+#
+# The toolchain comes from rust-toolchain.toml (rustup on the runner reads
+# it). Actions are pinned to major-version tags; pin them to commit SHAs if
+# the repository's policy requires it.
+
+name: ci
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "17 3 * * 1" # Mondays 03:17 UTC: the deep run
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 1
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      # The S3 adapter and the binaries' s3: store are behind a feature.
+      - run: cargo clippy -p cirrus-storage -p cirrus-cli --all-targets --features cirrus-storage/s3,cirrus-cli/s3 -- -D warnings
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - run: cargo nextest run --workspace
+      # Mocked-HTTP S3 adapter tests (the 18 live MinIO cases stay ignored:
+      # CI has no pinned MinIO; see CLAUDE.md §0).
+      - run: cargo nextest run -p cirrus-storage --features s3
+
+  simulator:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p cirrus-cli --bin cirrus-sim
+      # Every seed that ever failed, each also checked for determinism.
+      - run: cargo sim --regression
+      - run: cargo sim --seeds 10000
+      # A different sample of seeds every run, checked for determinism.
+      - name: determinism sample
+        run: |
+          base=$(( GITHUB_RUN_NUMBER * 1000 + 1000000000 ))
+          for i in 0 1 2 3 4 5 6 7; do
+            cargo sim --seed $(( base + i )) --check-determinism > /dev/null
+          done
+
+  deep:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - run: PROPTEST_CASES=10000 cargo nextest run --workspace --release
+      - run: cargo build --release -p cirrus-cli --bin cirrus-sim
+      # A new block of a million seeds each week (seeds 0..1M are swept
+      # locally, docs/progress/phase-6-M5.md).
+      - name: 1M-seed sweep
+        run: |
+          start=$(( ( $(date +%s) / 604800 ) * 1000000 ))
+          cargo sim --seeds 1000000 --start "$start"
