@@ -2,7 +2,7 @@
 
 This document explains *why* each protocol is safe. CLAUDE.md §4 states the protocols; this file must stay in sync with the code (CLAUDE.md §7.1). Each section is marked **implemented** or **planned**.
 
-Status: M3c. Fencing, manifest CAS, recovery, the block cache, compaction and read replicas are implemented. GC (M3d) is still **planned**. Each section's heading says which.
+Status: M1–M6 complete. Fencing, manifest CAS, recovery, the block cache, compaction, read replicas, GC and the deterministic simulator (§11) are implemented. Each section's heading says which. §12 is an index: each protocol, the invariant it keeps, where the argument is, and what tests it.
 
 ---
 
@@ -169,7 +169,7 @@ Each fencing invariant was mutation-checked: 10 mutants, all caught.
 
 See §6: epoch ordering (§6.1), the acknowledgement path (§6.3), and replay (§6.1, step 3).
 
-## 5. GC clock rule (design decision, planned M3)
+## 5. GC clock rule (implemented, M3d: `cirrus_engine::gc`; full protocol in §10)
 
 CLAUDE.md §4.9 records the decision: GC age is `store_now − object.LastModified`. Here `store_now` is the `LastModified` of `gc/clock-probe`, which GC overwrites and HEADs on each run.
 
@@ -239,9 +239,19 @@ The result is a duplicate reference, and GC could later delete the SST while the
 
 1. **Epoch bump.** CAS-commit `writer_epoch + 1`, relative to whatever base the CAS finally lands on, so a rebase re-bumps. From this commit on, every manifest commit by an older writer fails. Its CAS gets 412, it rebases, its edit sees `writer_epoch ≠ mine`, and it stops with `EpochFenced`.
 2. **WAL fence** at `max(listed max, replay_after_wal_id) + 1` (§4).
+2b. **Still the newest writer?** Re-read the newest manifest. If its `writer_epoch` isn't ours, give up with `EpochFenced` (B-15). Otherwise continue from that manifest (it may carry compactions committed since step 1).
 3. **Replay** WAL objects with ids in `(replay_after_wal_id, fence)` into the memtable. Set `next_seq = max(manifest.next_seq, max replayed seq + 1)`.
 
 *Why this order.* If the fence came first, the old writer could still commit a flush between the fence and the bump, advancing `replay_after_wal_id` after we had read it. We would then replay from a stale point, which is merely wasteful, but our first flush commit would also have to merge their L0 change. With bump-first, no stale commit can land after step 1, so the `replay_after_wal_id` we read in step 2 is final for the previous writer. Every write the previous writer acknowledged is then either in an SST referenced by that manifest, or in a WAL object with id in `(replay_after_wal_id, fence)`, which we replay.
+
+*Why step 2b (B-15).* Steps 1 and 2 are separate requests, so a writer can be **paused** between them. Then a newer writer can do steps 1 and 2 completely, and the paused one resumes and fences the WAL above it. Without 2b, the paused writer finished opening:
+- it owned the WAL, so it acknowledged writes;
+- its epoch was stale, so it could never commit a flush;
+- the newer writer, whose epoch readers and the fencing checker trust, kept serving reads that missed those acknowledged writes until its own next WAL write failed.
+
+With 2b, consider any writer `A` that finishes opening, i.e. read `writer_epoch = A` after claiming fence `f_A`. Any later writer `B` bumps the epoch after that read, so `B`'s fence comes after `f_A` too (its listing sees `f_A`), and `A` finds out at its next WAL write. Any earlier writer was fenced by `f_A`. So **a writer that finished opening owns both the newest epoch and the WAL, until the next takeover.**
+
+What 2b doesn't prevent: the paused writer's fence still takes the newer writer's next WAL id before 2b makes it give up. The newer writer then fails its next WAL write with `Fenced` and stops. That costs liveness, not safety (no acknowledged write is lost, and its unacknowledged writes are "maybe" writes); a supervisor restarts it, and the restart wins (§11.3, `writer_life`). Test: `a_writer_paused_between_epoch_bump_and_wal_fence_gives_up` (engine, and the simulator scenario of the same name).
 
 *A crash between the bump and the fence* is harmless. The next opener bumps again (epochs are cheap and needn't be dense), and the old writer, if still alive, keeps writing WAL objects. Those land below the next opener's fence and are replayed. The old writer just can't commit manifests any more. (Test: `crash_between_epoch_bump_and_fence`.)
 
@@ -273,7 +283,21 @@ The result is a duplicate reference, and GC could later delete the SST while the
 
 ### 6.3 The acknowledgement path
 
-`Db::put` appends to the WAL batch and inserts into the active memtable **under one lock**, so WAL order equals seq order and `first_wal_id` bounds hold. It then awaits `wait_durable(ticket)`. The batch is written by the group-commit driver every `wal_flush_interval`, or inline by the write that pushes it past `wal_flush_bytes` (CLAUDE.md §4.3). Reads on the writer see not-yet-durable writes (read-your-writes). If the writer crashes, those are "maybe" writes (CLAUDE.md §6.4).
+`Db::put` appends to the WAL batch and inserts into the active memtable **under one lock**, so WAL order equals seq order and `first_wal_id` bounds hold. It then awaits `wait_durable(ticket)`. The batch is written by the group-commit driver every `wal_flush_interval`, or inline by the write that pushes it past `wal_flush_bytes` (CLAUDE.md §4.3).
+
+**Under load, flushes chain.** After a tick, `run_group_commit` keeps flushing as long as writes are pending: as soon as one WAL PUT completes, the records that arrived during it go out in the next PUT. A busy writer therefore issues one WAL PUT per PUT latency, not one per interval, and a write waits about one or two PUT latencies rather than up to `wal_flush_interval`. This is a latency-over-cost choice, and it has no effect on safety: the PUTs are still sequential, one object in flight at a time (§4.1 I2). Its cost is measured in docs/benchmarks.md §Cost model. A deployment that cares more about cost could flush only on the interval or the byte threshold; that would cap WAL PUTs at `1 / wal_flush_interval` per second.
+
+### 6.4 Reads see only durable writes (B-14)
+
+`Db::get` and `Db::scan` read at a **durable snapshot**: the highest seq `s` such that every seq `≤ s` is durable. It is the larger of
+- `durable_seq`: the highest seq in a WAL batch confirmed durable. Batches are sealed and confirmed in order, so the `Db` keeps `(batch, max seq)` for unconfirmed batches and advances past every batch `≤ WalWriter::durable_batch()`. Replayed records start out durable.
+- the manifest's `flushed_seq`. A flush doesn't wait for the WAL, so a committed SST can hold records whose WAL batch is unconfirmed, and they are durable through the SST. Every SST seq is `≤ flushed_seq`, and every memtable seq is above it.
+
+*Why.* Before the fix, reads saw every memtable record, including writes whose WAL PUT hadn't been confirmed. If that write was then lost (the writer was fenced, or crashed), a client had seen a value that later vanished. A register that returns a value and later forgets it isn't linearizable, and the simulator's model caught it ("an observed maybe write must not vanish", CLAUDE.md §6.4).
+
+*Read-your-writes still holds.* `put` returns `Ok` only after its batch is confirmed, which is exactly when the snapshot covers it.
+
+Tests: `reads_see_a_write_only_once_it_is_durable`, `a_fenced_writers_lost_write_is_never_visible`, `records_in_a_committed_sst_are_visible_before_their_wal_confirms`.
 
 ## 7. Block cache (implemented, M3a: `cirrus-cache`)
 
@@ -500,7 +524,7 @@ Manifest objects are immutable and their versions are dense, so "higher version"
 **What GC must guarantee (requirement on M3d).** An SST that manifest `u` stopped referencing (it is in `u−1` but not in `u`) may be deleted only once **manifest `u` itself** is older than `gc_grace_period + 1 s` by the store clock, i.e. `store_now − LastModified(manifest u) > grace + 1 s`. Then:
 
 - A replica that refreshes successfully at least once per `gc_grace_period` holds, at any moment, a manifest that was the newest less than `grace` ago. Every SST it references was dropped, if at all, by a manifest younger than `grace`, so none is deleted. The default `manifest_poll_interval` of 1 s against the default grace of 10 min leaves a margin of about 600 polls.
-- **The object's own age is not enough** (B-11). CLAUDE.md §4.9 states the age rule as `store_now − object.LastModified`. That protects *fresh* objects (an orphan SST whose manifest commit is still in flight), but a compaction input is usually old already: an SST written an hour ago and compacted away now is older than `grace` the moment it is dropped. Under the object-age rule alone it could be deleted as soon as it leaves the `gc_manifest_retention` window, while a replica that polled one second earlier is still reading it. Retention by manifest **count** doesn't bound this either: a burst of flushes can move the window in less time than a poll interval. M3d must therefore apply **both** ages: the object's (for orphans) and the dropping manifest's (for everything a retained or recent manifest referenced). This conflicts with the letter of CLAUDE.md §4.9 and is flagged for the owner; Phase 4 designs the exact rule.
+- **The object's own age is not enough** (B-11). CLAUDE.md §4.9 states the age rule as `store_now − object.LastModified`. That protects *fresh* objects (an orphan SST whose manifest commit is still in flight), but a compaction input is usually old already: an SST written an hour ago and compacted away now is older than `grace` the moment it is dropped. Under the object-age rule alone it could be deleted as soon as it leaves the `gc_manifest_retention` window, while a replica that polled one second earlier is still reading it. Retention by manifest **count** doesn't bound this either: a burst of flushes can move the window in less time than a poll interval. M3d must therefore apply **both** ages: the object's (for orphans) and the dropping manifest's (for everything a retained or recent manifest referenced). M3d implements exactly this (§10.2); CLAUDE.md §4.9 now states it.
 
 **A replica that can't refresh for longer than the grace period** (a long partition, a paused process) may find its SSTs gone. Its reads then fail with a store error (`NotFound`); they never return wrong data, because SSTs are immutable and a missing object can't be confused with an empty one. Cached blocks of a deleted SST are still the right bytes for the manifest held. The next successful refresh fixes it. Test: `a_replica_on_an_old_manifest_needs_the_compacted_inputs` deletes compaction inputs early (what a GC without the grace period would do) and shows exactly that.
 
@@ -529,4 +553,223 @@ Test: `a_replica_never_writes` runs open, refresh, follow, get and scan through 
 - **Polling.** `follow_polls_every_interval_and_reports_every_outcome` records every sleep: one poll interval between refreshes, and a failed refresh is reported and followed by the next poll.
 - **Never writes.** `a_replica_never_writes`, above.
 - **Property test.** `replica_reads_match_the_manifest_it_holds_and_never_go_back`: random puts, deletes, flushes, compactions and refreshes; after every step each replica read must match a model of the writes flushed as of the manifest it holds, and its version must never decrease.
+
+## 10. Garbage collection (implemented, M3d: `cirrus_engine::gc`; runs in `cirrus-compactor --gc`)
+
+GC deletes objects nothing can need any more: SSTs no reader can reach, WAL objects already in SSTs, and old manifests. It is the only part of Cirrus that **removes** data, so every rule below is about never deleting something that can still be read, replayed or committed. Everything else in the store is immutable, which is what makes these rules checkable.
+
+### 10.1 One run
+
+1. **Store clock (§5).** Overwrite `{root}gc/clock-probe`, HEAD it; its `LastModified` is `store_now`. All ages are `store_now − LastModified`, both stamped by the store, so process clock skew can't matter. "Old" means `old_enough(store_now, LM, grace)`: strictly more than `grace + 1 s` (§5.1).
+2. **List manifests** and compute the protected range `v ≥ floor` (§10.2). Read every protected manifest (cached by `(version, etag)`; manifests are immutable) and collect the SSTs they reference.
+3. **Candidates:**
+   - **SSTs** under `{root}sst/` with an engine-shaped key, referenced by no protected manifest, and old.
+   - **WAL objects** with id ≤ the newest manifest's `replay_after_wal_id`, old, and **not 57 bytes** (fencing objects are kept forever, §4.2).
+   - **Manifests** with version `< floor` and old. Never the newest (`floor ≤ latest`).
+4. **If any SST is a candidate: fencing commit (§10.4).** CAS-commit a copy of the newest manifest as `latest + 1`, but only if the newest is still the version analysed in step 2. If the manifest moved, skip SST deletion this run (`GcReport::raced`).
+5. **Delete** the SSTs, then the WAL objects, then the manifests **in ascending version order** (§10.3).
+
+Every delete is idempotent ("deleting a missing key succeeds", §3). A crash anywhere leaves only a subset of the run's deletions done, each individually safe, and the next run computes the same candidates again (test: `a_crash_in_the_middle_of_a_gc_run_is_finished_by_the_next`, which crashes the run before each of its deletes in turn).
+
+### 10.2 Which manifests are protected (B-11)
+
+`floor = min(retained_from, held_from)`, where
+- `retained_from = latest − manifest_retention + 1`: the newest `gc_manifest_retention` versions (CLAUDE.md §4.9; at least 1);
+- `held_from` = the **newest** version that is already old (older than grace + 1 s), or 0 if none is.
+
+**Why `held_from`.** A reader (replica, or a writer that hasn't refreshed) holds some manifest `v` and reads the SSTs it references. If `v < held_from`, then `v + 1 ≤ held_from` exists and is old, i.e. the store stamped `v + 1` more than `grace + 1 s` ago. The reader's last successful LIST showed `v` as the newest, so it happened before `v + 1` existed: more than `grace` ago. So **every reader that refreshes at least once per grace period holds a protected manifest**, and every SST it can read is kept. Retention by version count alone can't give this: a burst of commits can move `latest − retention` past a manifest in less than a poll interval (test: `gc_keeps_objects_a_reader_on_an_old_manifest_needs_within_grace`, where the dropped SSTs are an hour old and five flushes push the reader's version out of a one-version window).
+
+An SST dropped by manifest `u` (in `u − 1`, not in `u`) is therefore deleted only once `u` has been the past for longer than the grace period, which is the requirement stated in §9.3. A reader that hasn't refreshed for longer than that may get `NotFound` errors, never wrong data (§9.3).
+
+Manifests below `floor` are deleted. Readers never need old manifest objects (they read the newest at refresh time), and a reader's in-memory copy doesn't depend on the object.
+
+### 10.3 Deleting manifests can't revive an old version (B-13)
+
+A manifest commit is a create-only PUT of `base + 1`. Once GC deletes old versions, a create of a deleted version **succeeds**. A writer whose base is old (a long pause between reading its base and committing) would "commit" a version nobody reads, since readers take the highest version, and believe its flush landed. It would drop its frozen memtable and advance `replay_after_wal_id` in its own view. Its next commit rebases onto the real newest manifest *without* that SST, and WAL GC later deletes the WAL objects that held those writes. That is lost acknowledged data.
+
+**Fix.** After a create of `base + 1` that is ours, `manifest::commit` HEADs `base`. If it's gone, the create revived a deleted version: treat it as a lost race and rebase on the newest manifest. The edit runs again against it, so epoch and markers decide.
+
+**Why the HEAD is conclusive.** GC deletes a version only below `floor ≤ held_from`, so `base + 1` was deleted only if some version `≥ base + 1` was already old, and GC deletes manifests in ascending order, so `base` went first. Conversely, if our create of `base + 1` was genuinely new, `base` can't be deleted yet: that would need a version `≥ base + 1` to be older than grace, but the newest of them is the one we just created. So "base present" ⇔ "our version is not a revival", with no timing assumption. The revived object is harmless (not the newest) and GC collects it once old. Test: `a_commit_on_a_base_gc_deleted_rebases_instead_of_reviving_an_old_version`.
+
+### 10.4 Deleting orphan SSTs vs. a slow commit (B-12)
+
+Flushes and compactions upload SSTs **before** committing the manifest that references them. Until the commit, those SSTs look exactly like orphans from a crash. If GC deletes them and the commit lands afterwards, the newest manifest references a missing SST: data loss. An object-age rule alone can't prevent this, because a commit can be arbitrarily slow (an ambiguous commit retried later, a long pause).
+
+Two mechanisms together make it safe:
+
+- **Commit deadline (writer and compactor).** A commit attempt (every round, rebases included) may reference new SSTs only if their upload started less than `commit_deadline` ago by the committing process's own clock (`DbOptions::commit_deadline`, `CompactorOptions::commit_deadline`, default 5 min). Past it, the commit fails with `CommitDeadline`. The flush re-uploads its memtable under a new id, and the compactor drops the job and plans again. A pending retry that is already past its deadline does the same without trying. If the old commit had landed after all, the monotone markers (`flushed_seq`, `last_compaction_id`) make the redo a no-op, and the redo's uploads become orphans.
+- **GC's fencing commit.** Before deleting any SST, GC commits a copy of the manifest it analysed as the next version (only if that is still the newest).
+
+**Why it is safe.** Let GC decide at store time `T_g` that SST `s` is an orphan, so `s` was stamped more than `grace + 1 s` before `T_g`. Then commit its fence `F = L + 1` at `T_F > T_g`. Consider any commit `C` that would reference `s`:
+- If `C`'s deadline check ran **after** `T_F`: `s`'s upload started before its `LastModified`, more than `grace` before `T_g`, so more than `grace > commit_deadline` before the check. The check fails, provided process clocks don't run slower than real time by a factor of `grace / commit_deadline` (2 with defaults). Clock **offsets**, which are what the simulator skews, don't matter: the deadline uses one process's elapsed time.
+- If the check ran **before** `T_F`: `C`'s base was read before the fence existed, so it targets a version `≤ L + 1`. That version exists (`L + 1` is the fence; lower ones are older commits), so the create fails and `C` rebases, which re-runs the check after `T_F`: case 1. If the target had been deleted by GC, the create "succeeds" but §10.3 catches it and rebases: case 1 again.
+- If `C` **landed before** GC listed manifests, `s` is referenced by a protected manifest and isn't a candidate. If `C` landed between GC's LIST and its fence, the fence's CAS sees a newer manifest, so GC skips SST deletion this run (`gc_skips_sst_deletion_when_the_manifest_moves_during_the_run`).
+
+So no commit can reference an SST GC deleted. There is **no bound on pauses**; the only timing assumption is the clock-rate one above. The cost is one extra manifest version per GC run that deletes SSTs.
+
+Tests: `a_late_flush_commit_never_references_an_sst_gc_deleted` (a flush held at its commit for longer than the grace period loses to GC's fence and stops at its deadline; the next flush re-uploads), `a_flush_retry_past_its_deadline_uploads_a_new_sst`, and `a_compaction_retry_past_its_deadline_is_replanned`.
+
+**Configuration constraint.** `gc_grace_period > commit_deadline`, plus margin. `cirrus-compactor --gc` refuses a grace period that doesn't exceed its own `--commit-deadline-secs`. The writer's deadline is set on the writer and must also be below the grace period: an operator constraint, documented in CLAUDE.md §4.9. Jobs whose uploads take longer than `commit_deadline` never commit (they re-plan forever), so large compactions need both raised. Splitting jobs is a possible later improvement.
+
+### 10.5 WAL objects and fencing objects
+
+- A WAL object with id ≤ `replay_after_wal_id` of the newest manifest is fully contained in SSTs that manifest references, and recovery replays only ids above it, so it is never read again. A new writer's fence id is `max(listed max, replay_after_wal_id) + 1` (B-2), so deleting them can't make it reuse an id.
+- A zombie writer can re-create a deleted id `≤ replay_after_wal_id` with its own in-flight bytes (§4.2, "subtler cases"). That's safe, and GC deletes the object again later.
+- **Fencing objects (57 bytes) are never deleted** (§4.2, B-1). Test: `gc_never_deletes_latest_manifest_or_fencing_wal`, which also shows the first of four writers, paused through repeated GC runs, still fenced.
+
+### 10.6 Where GC runs
+
+GC runs **inside the compactor process**, behind `cirrus-compactor --gc` (with `--gc-grace-secs`, `--gc-retention`, `--gc-interval-ms`). It needs no epoch of its own: any number of GC runs may overlap with each other and with everything else. Each run's safety rests on its own probe, its own fence and idempotent deletes. Its fencing commit is written with the compactor role in the object header, so no format change was needed (header roles are writer and compactor). Process clocks are used only for pacing the GC interval.
+
+### 10.7 Tests
+
+`crates/engine/tests/gc.rs`, besides the ones above:
+- `gc_never_deletes_a_referenced_object` (retention 1, 2 and 5; after every run every SST of every retained manifest exists and the newest manifest reads back the model);
+- `gc_respects_store_clock_not_process_clock` (GC's clock a day ahead and a day behind give identical decisions);
+- `gc_rounding_margin` (observed age exactly `grace + 1 s` is kept; the fractional-grace case the margin exists for is kept);
+- `gc_deletes_orphan_sst_from_crashed_flush_after_grace` and `gc_deletes_orphan_compaction_outputs_after_grace`;
+- the property test `gc_never_loses_data_or_breaks_a_reader_within_grace`. Random writes, crashed flushes, takeovers, compactions, store-clock jumps, GC runs and refreshes of a replica **without a block cache** (so cached blocks can't hide a deletion). After every step: retained references exist, every fencing object ever written exists, and the replica, if it refreshed within the grace period, reads exactly its manifest's state. At the end a new writer recovers every acknowledged write. **Checked by negative control:** with the `held_from` bound removed (the B-11 bug), it fails in 3 of 3 runs at 2000 cases. The first version of this test used a cached replica and passed with the bug; that is why the replica is uncached.
+
+
+## 11. Deterministic simulator (implemented, M4: `cirrus-sim`, binary `cirrus-sim` / `cargo sim`)
+
+One seed decides everything: the fault configuration, the workload, every scheduling choice, every latency, every injected fault. A failing seed replays exactly, and so does the whole run (§11.7).
+
+### 11.1 Executor (`executor.rs`)
+
+- **One thread.** Tasks are futures tagged with the simulated process they belong to. Killing a process drops its futures, which is a crash at whatever `.await` each was parked on. Pausing a process stops polling its tasks without dropping them; that is the "zombie" GC pause.
+- **Seeded order.** Among the tasks that are ready, the next one to poll is picked by the seeded `Rng`.
+- **Virtual time.** Time moves only when no unpaused task is ready, and then jumps straight to the next timer, or to the driver's next scripted event.
+- **Real wakers.** A task blocked on something other than a timer (a group commit, a client waiting for its reply) is polled again only when woken.
+
+*What it can't reach.* Tasks switch only at an `.await`, so a race whose window has no `.await` inside it can't happen under any seed (CLAUDE.md §6.1). B-8, the block cache's single-flight gap, is such a race. It is covered by a real-thread stress test in an exempt module instead (`b8_concurrent_misses_on_one_block_cost_one_fetch_memory_only`).
+
+### 11.2 Clocks (`clock.rs`)
+
+- **Process clocks.** Every process has its own `SkewedClock`: true time plus an offset. The offset starts within ±1 day (half the seeds) or ±5 s, and `ClockJump` events move it: forward by up to 1 hour, backward by up to 1 s.
+- **Store clock.** The object store has its own `StoreClock`, which sets `LastModified`. It runs up to 1 hour ahead of true time and is independent of every process clock (CLAUDE.md §4.9).
+- **The backward-jump bound is an assumption, not a gap.** B-12's proof (§10.4) needs process clocks not to run much slower than real time while a commit is in flight. A backward jump of 1 s stays well within the slack between the simulator's `commit_deadline` (4 s) and grace period (10 s). Larger backward jumps would break a documented precondition, not find a bug.
+
+### 11.3 Processes (`sim.rs`)
+
+| Process | What it runs | Crash | Takeover |
+|---|---|---|---|
+| writer | `writer_life`: open (retried every 500 ms if it fails), group commit, a memtable flush when one is due or every 1 s, a manifest refresh every 2 s, until fenced. If it is still the newest writer clients know when it finds itself fenced, it reopens (a supervisor restart, §6.1). | its tasks are dropped; its disk cache is crashed with torn unsynced writes | `TakeoverWriter`: pause the writer up to 12 s and start a new one; the old one resumes as a zombie |
+| compactor + GC | `Compactor::compact` every 300 ms, `Gc::run` every 1 s, in one process as in `cirrus-compactor --gc` (§10.6) | dropped | `TakeoverCompactor`, same as for the writer |
+| replicas (1–2) | `Replica::refresh` every 300 ms, block cache over a `SimDisk` | dropped; the disk loses unsynced writes | — |
+| clients (2–4) | 10–50 ops each: put, delete, get, scan or think | — | — |
+
+- **Client ops run inside the target's process.** A write is a task in the writer's process, and the client waits on a oneshot reply. If the writer crashes, the reply never comes, and the write is a "maybe" write.
+- **Routing.** Clients send to the newest-epoch writer (`Target::Writer`), to the zombie (`Target::Zombie`, 5% of writes, so zombies also acknowledge), or to a replica.
+- **Small key space.** 3–8 keys per seed (`k00`…`k07`), so there are many conflicts.
+
+### 11.4 Faults (swarm testing)
+
+Each seed first draws *which* faults are on and their rates, so some seeds have no store faults and some have all of them:
+
+| Layer | Faults (each on with probability ½ unless noted) |
+|---|---|
+| Store | 503 (≤ 8% of requests), 409 `Conflict` on conditional PUTs (≤ 20%), ambiguous-not-applied (≤ 5%), ambiguous-applied (≤ 5%) |
+| Network | Pareto latency (on in 80% of seeds): base 0.2–20 ms, tail index 1.1–3.1, capped at 3 s, with LISTs 1–21× slower |
+| Disk cache | torn writes, fsync that does nothing, ENOSPC, bit flips on read, read errors (each ≤ 5–10%) |
+| Process | 0–3 writer crash/restarts, 0–2 writer takeovers with pauses of 0.2–12 s, 0–2 compactor crashes, a compactor takeover (30% of seeds), 0–2 replica crash/restarts, 0–4 clock jumps |
+
+Not injected: stale reads (S3 and the pinned MinIO are strongly consistent, CLAUDE.md §6.3).
+
+### 11.5 Model and checkers
+
+**The model** (`model.rs`) is a per-key register with unique values. Each write records when it was invoked and its *effective ack*: when it was acknowledged, or when a read first returned it. A read may return write `X` only if
+- `X` was invoked before the read ended, and
+- no write known to come after `X` took effect before the read started.
+
+A write comes after `X` if it was invoked after `X`'s effective ack, or if a read of `X` ended before a read of it began (observation order). This is a necessary condition for a linearizable register, so it has no false positives. It catches:
+- lost acknowledged writes;
+- phantoms;
+- an observed "maybe" write that later vanishes;
+- a value that comes back after a newer one was seen.
+
+**Which reads are checked fully.** A read on a writer must be linearizable only if no newer writer epoch had been committed when it returned. A superseded writer can't know until its next write fails (§6.1, no leases). Reads on zombies and replicas are checked for phantoms only. Replicas are additionally checked for monotonic manifest versions per replica slot.
+
+| Checker | When | Catches |
+|---|---|---|
+| model read rule | every get, and every key of every scan | lost acked writes, phantoms, vanished maybe-writes |
+| scan shape | every scan | unsorted output, duplicates, keys out of range |
+| replica monotonic | every replica refresh | version going back |
+| fencing | every manifest create | two component instances committing with the same (role, epoch); a component writing another role's header |
+| revival | every flush or compaction that reports `Committed` | a committer believing in a version it re-created after a newer one existed (B-13) |
+| GC | right before every DELETE applies | deleting the newest manifest, a fencing WAL object, a WAL object above `replay_after_wal_id`, an SST of a retained manifest, or an SST of the manifest a replica refreshed within the grace period (less 1 s for the refresh's own delay) |
+| structure | after every manifest create, and at the end | undecodable manifest; `next_seq ≤` some SST's `max_seq`; the newest manifest referencing a missing SST |
+| liveness | throughout | more than 3 M polls, or a final phase that doesn't finish within 120 s of virtual time |
+
+**The final check.** Every fault is turned off, every process is stopped, and a new writer recovers. Every key and a full scan must satisfy the model. Then the writer flushes everything, and a fresh replica must read exactly what the writer reads.
+
+### 11.6 Scripted scenarios (`crates/sim/tests/scenarios.rs`)
+
+Some interleavings random seeds reach rarely. These are forced with instance-targeted delay rules, pauses and one-shot faults. Each scenario runs all the checkers and also asserts from the trace that its interleaving really happened:
+
+- `a_writer_paused_between_epoch_bump_and_wal_fence_gives_up` (B-15);
+- `a_writer_restarted_after_gc_emptied_the_wal_fences_above_replay_after` (the fence floor, §4.2);
+- `the_zombie_wins_the_race_for_the_next_wal_id`;
+- `an_ambiguous_flush_commit_then_a_compaction_then_the_retry`;
+- `an_ambiguous_compactor_commit_is_recognised_on_retry`;
+- `gc_under_heavy_clock_skew_deletes_only_garbage`;
+- `a_scenario_is_deterministic`.
+
+### 11.7 Determinism
+
+- **The trace.** Every store request, process event and checker verdict appends one trace line. The run's identity is an FNV-1a hash of the trace.
+- **The check.** `cargo sim --seed S --check-determinism` runs the seed twice, once logging (printing the trace, or keeping it in memory under `--regression`) and once not, and requires identical hashes, lengths and verdicts. The check caught one real leak while being built: the traced config included the logging flag.
+- **What is exempt.** Only `sweep.rs` uses real processes, threads and time (the CLAUDE.md §5 exemption). Each seed runs single-threaded inside one child process, `cirrus-sim --worker START COUNT`.
+
+### 11.8 Shrinking
+
+`--shrink` re-runs the seed with a smaller workload (at most 400 runs), keeping a change if the run still fails:
+1. drop scripted events one at a time, from the last;
+2. drop whole clients;
+3. drop chunks of each client's ops, halving the chunk size down to single ops.
+
+The seed's configuration stays fixed; only the workload shrinks.
+
+### 11.9 Do the checkers bite? (negative controls)
+
+Each known bug was re-introduced into the engine one at a time, then the 10 000-seed sweep and the scenarios were run:
+
+| Re-introduced bug | 10 000-seed sweep | Scenario |
+|---|---|---|
+| B-14: reads see non-durable writes | 12 seeds fail (model) | — |
+| B-11: GC floor without `held_from` | 22 seeds fail (GC checker: replica's SST deleted) | — |
+| GC deletes fencing WAL objects | 9 370 seeds fail (GC checker) | — |
+| B-13: no base HEAD after a create | 11 seeds fail (revival checker) | — |
+| B-15: no epoch re-check after the fence | 0 | `a_writer_paused_…` fails (model: stale read on the newest writer) |
+| fence without the `replay_after_wal_id` floor | 0 | `a_writer_restarted_…` fails (model: lost acked write) |
+
+The revival checker was added because the first B-13 control found nothing. The last two races need a pause in one exact window, or GC to empty the WAL just before a restart, which random seeds reach rarely. That is why they have scenarios.
+
+### 11.10 Limits
+
+- **Races without an `.await`** (§11.1).
+- **Short runs.** A run lasts 15–40 s of virtual time with a 10 s grace period, so long-term shapes (many sorted runs, large SSTs) are not exercised. Benchmarks cover scale (`docs/benchmarks.md`).
+- **One database, small values,** and no weak-consistency store mode.
+- **The GC checker's "live replica" rule** treats a replica as live if it refreshed within the grace period less 1 s. That is the contract of §9.3, not a stronger one.
+
+## 12. Safety index
+
+Each protocol, the property it guarantees, where the argument is made, and how it's checked. "Sim" means the property is a simulator checker (§11.5), exercised on 1 000 000 seeds with every fault type on.
+
+| Protocol | Guarantees | Why it holds | Checked by |
+|---|---|---|---|
+| WAL fencing | An acknowledged write is never lost to a takeover; a fenced writer never acknowledges again | Dense create-only ids, no skipping, resolve-before-judging; the fence id is exactly the first id the old writer would write at or above (§4.1–§4.2) | `crates/engine/tests/wal_fencing.rs`; scenario "zombie wins the WAL id race"; sim (model read rule, fencing) |
+| Ambiguous PUTs | A PUT that timed out but applied is recognised as ours; one that didn't is retried | Write token in every object header, read back on 412 (§4.1 I3) | `ambiguous_put_applied_then_fenced_then_retry_acks_safely`; sim (ambiguous-applied and ambiguous-not-applied faults) |
+| Open: epoch bump → fence → 2b → replay | The new writer replays everything acknowledged, and a writer that finished opening owns both the newest epoch and the WAL | Bump first fixes `replay_after_wal_id`; 2b catches a writer paused between bump and fence (§6.1, B-15) | `crates/engine/tests/recovery.rs`; scenario B-15; sim |
+| Fence floor | Fence ids never reuse ids that replay skips | Fence at `max(listed, replay_after_wal_id) + 1` (§4.1, B-2) | scenario "fence floor" |
+| Manifest CAS | Each version is committed once; concurrent edits all survive | Create-only PUT of `v+1`, rebase and re-apply; edits test monotone markers, never presence (§6, B-6) | manifest unit tests; sim (one committer per (role, epoch)) |
+| Manifest deletion | A stale commit can't revive a deleted version | HEAD of the base after the create; ascending deletion (§10.3, B-13) | `a_commit_on_a_base_gc_deleted_rebases_instead_of_reviving_an_old_version`; sim revival checker |
+| Flush | A retried flush never applies twice and never resurrects compacted data | `flushed_seq` marker (§6.2, B-4, B-6) | `flush_retry_after_compaction_moved_the_sst_does_nothing` |
+| Durable reads | A value someone saw never vanishes | Reads at the durable snapshot (§6.4, B-14) | `reads_see_a_write_only_once_it_is_durable`; sim model |
+| Compaction | Never puts an older version above a newer one; never drops an SST the writer added; a stale compactor stops | Oldest L0 suffix + newest runs only (§8.1); edits touch disjoint fields; epoch checked before the marker (§8.3) | `crates/engine/tests/compaction.rs`; scenarios for ambiguous flush and compactor commits; sim structure checker |
+| Tombstones and shadowing | Deletes don't resurrect | Tombstones dropped only with the bottom run; shadowed versions dropped only while there are no snapshots (§8.4) | compactor tests; sim model |
+| Replicas | The version never goes backwards; replicas never write | Strictly-higher check before load and under the swap lock (§9.2); no write path (§9.4) | replica tests (spy store); sim (monotonic replica checker) |
+| GC | Never deletes anything a protected manifest, a live replica or an in-flight commit needs; never deletes a fencing object | Store clock only, +1 s margin (§5); protected set with `held_from` (§10.2, B-11); fencing manifest copy plus commit deadline (§10.4, B-12); 57-byte fences kept forever (§4.2, B-1) | `crates/engine/tests/gc.rs` and its proptest; `cargo mutants` on gc.rs; scenario "GC under heavy skew"; sim (GC-at-delete checker) |
+| Block cache | Disk-cache corruption never reaches a reader | Every disk read verified, and any doubt is a miss (§7) | `crates/cache/tests/block_cache.rs`; sim (disk faults) |
+| Determinism | Any failure replays from its seed | All nondeterminism injected (CLAUDE.md §5), lint-enforced; trace hash compared (§11.7) | `cargo sim --check-determinism`; `--regression` |
 

@@ -10,13 +10,16 @@ Bugs found in Cirrus, with how each was found (CLAUDE.md §7.5). Each entry reco
 
 Every simulator-found fix also appends its seed to `tests/regression_seeds.txt`.
 
-**Commits.** The repository is not under version control yet: git is handled by the project owner. Until it is, "Fix" names the change and the test that pins it, and the commit field reads "uncommitted".
+**Commits.** The project owner does all git operations. A fix that isn't committed yet says "uncommitted", and its "Fix" field names the change and the test that pins it. Replace that with the commit id once it lands.
 
 ---
 
 ## Found by the simulator
 
-None yet. The simulator lands in M4.
+- **Engine bugs:** B-14 (dirty reads on the writer) and B-15 (a stale opener fences the WAL behind a newer writer). Both were found in the first sweeps of M4.
+- **Simulator bugs:** S-1 … S-4, bugs in the harness itself.
+
+Their entries come after B-1 … B-13 (below), so the numbering stays in order. After those fixes, a 1 000 000-seed sweep with every fault type on found nothing new (docs/progress/phase-6-M5.md).
 
 ---
 
@@ -132,5 +135,86 @@ These came from design review, test planning, mutation testing, and the first ru
 - **Found by:** design review while writing docs/design.md §9.3 (M3c, read replicas). Never in code: GC (M3d) isn't implemented yet. No seed.
 - **Symptom (on paper):** under CLAUDE.md §4.9, an object may be deleted when no retained manifest references it and `store_now − object.LastModified > grace + 1 s`. Take an SST written an hour ago. A compaction drops it in manifest `u`; a few quick flushes push `u−1` out of the `gc_manifest_retention` window; GC runs. The SST is unreferenced and an hour old, so it is deleted, while a replica that last polled one second before `u` committed still holds `u−1` and reads it. The replica's reads then fail with `NotFound` well within the grace period.
 - **Root cause:** the rule measures the age of the **object**, but what a reader on an older manifest needs is time since the object became **unreferenced**. These are the same only for objects that were never referenced (orphans). Retention by manifest count doesn't fix it, because versions can advance faster than a replica polls.
-- **Fix (uncommitted, design only):** docs/design.md §9.3 states the requirement for M3d: an SST dropped by manifest `u` may be deleted only once `store_now − LastModified(manifest u) > grace + 1 s`, in addition to the existing rules. That timestamp is still the store's clock, so §5's argument about clock skew carries over. The exact GC rule, its proof and its tests are Phase 4 work. CLAUDE.md §4.9 is not edited yet: the conflict is flagged for the owner.
+- **Fix (uncommitted):** `gc::Gc::run` protects every manifest from `min(retained_from, held_from)` up, where `held_from` is the newest manifest version already older than the grace period (docs/design.md §10.2). An SST dropped by manifest `u` therefore survives until `u` is older than the grace period. CLAUDE.md §4.9 now states this. Pinned by `gc_keeps_objects_a_reader_on_an_old_manifest_needs_within_grace` and by the property test `gc_never_loses_data_or_breaks_a_reader_within_grace`. With the `held_from` bound removed, the property test fails in 3 of 3 runs.
 - **Invariant:** GC never deletes an object referenced by a manifest a live reader holds, under any clock skew (CLAUDE.md §6.4, structure checker).
+
+### B-12. A slow flush or compaction commit could reference an SST GC had already deleted as an orphan
+
+- **Found by:** design review while implementing GC (M3d), before GC code existed. No seed.
+- **Symptom (reproduced by a test once GC existed):** a flush uploads its SST and its manifest commit stalls (an ambiguous result retried later, or a long pause). Meanwhile the SST grows older than the grace period, unreferenced, so GC deletes it as a crash orphan. Then the commit lands: the newest manifest references a missing SST, reads of it fail, and once `replay_after_wal_id` moves past the WAL objects that held the data, those writes are lost. The same applies to compaction outputs.
+- **Root cause:** "older than the grace period and unreferenced" can't tell a crash orphan from an upload whose commit is still coming. CLAUDE.md §4.9 assumed the grace period covers it, but nothing bounded how late a commit could land.
+- **Fix (uncommitted):** two parts (docs/design.md §10.4):
+  - writer and compactor commit new SSTs only within `commit_deadline` (default 5 min) of starting their upload, checked on every commit attempt; past it, the flush re-uploads and the compaction re-plans;
+  - GC commits a fencing copy of the newest manifest before deleting any SST, so a commit whose deadline check came before the fence must rebase and check again.
+
+  The proof needs no bound on pauses, only that process clocks don't run more than 2× slow.
+- **Tests:** `a_late_flush_commit_never_references_an_sst_gc_deleted`, `a_flush_retry_past_its_deadline_uploads_a_new_sst`, `a_compaction_retry_past_its_deadline_is_replanned`, `gc_skips_sst_deletion_when_the_manifest_moves_during_the_run`.
+- **Invariant:** every SST the newest manifest references exists (structure checker, CLAUDE.md §6.4); no lost acknowledged writes.
+
+### B-13. Deleting old manifests let a stale commit "succeed" by re-creating a deleted version
+
+- **Found by:** design review while implementing GC (M3d). No seed.
+- **Symptom:** a writer reads its base manifest `v`, pauses, and commits `v + 1` with a create-only PUT. If GC has deleted `v + 1` meanwhile (newer versions exist), the create **succeeds**. The writer believes its flush is committed, though readers take the highest version and never see it. Its next commit rebases onto the real newest manifest without that SST, and WAL GC later deletes the WAL objects holding those writes: lost acknowledged writes. A compactor would likewise report a job as committed that never was.
+- **Root cause:** create-only PUT at `base + 1` is a compare-and-swap only while every version up to the newest still exists. GC breaks that premise.
+- **Fix (uncommitted):** after a successful create of `base + 1`, `manifest::commit` HEADs `base`. If `base` is gone, the create was a revival, and the commit rebases. GC deletes manifests only in ascending order and only below a version older than the grace period, so "base present" exactly means "not a revival" (proof in docs/design.md §10.3). The cost is one HEAD per commit.
+- **Test:** `a_commit_on_a_base_gc_deleted_rebases_instead_of_reviving_an_old_version`.
+- **Invariant:** no lost acknowledged writes; each manifest version is committed once (fencing checker, CLAUDE.md §6.4).
+
+
+---
+
+## Found by the simulator: engine bugs
+
+### B-14. Reads on the writer returned writes that weren't durable yet, and could later vanish
+
+- **Found by:** the simulator (M4), in the first 300-seed sweep. Seed `0x89`, swarm config from `Config::from_seed(0x89)`: ambiguous results and latency on, a writer takeover with a 6.2 s pause. It reproduces today with the fix reverted as seed `0x2ce`, one of 12 failing seeds in 10 000.
+- **Symptom:** client `c1` puts `k04 = c1-18` on writer#1. writer#1 is fenced before the WAL batch lands, and the put fails with `Fenced`. A `get(k04)` on writer#1 *in between* returned `c1-18`. After recovery, `k04` reads its older value. A value that a reader saw vanished: the model's "an observed maybe write must not vanish" rule (CLAUDE.md §6.4).
+- **Root cause:** `Db::get` and `Db::scan` read the memtables at `MAX_SEQ`, which includes records whose WAL batch wasn't confirmed. The docstring called this read-your-writes, but read-your-writes only needs a write to be visible after `put` returns `Ok`, and by then it is durable.
+- **Fix (uncommitted):** reads use a durable snapshot, `max(highest seq in a confirmed WAL batch, flushed_seq)` (docs/design.md §6.4). `WalWriter::durable_batch` and `Ticket::batch` expose the batch numbers; the `Db` tracks `(batch, max seq)` for unconfirmed batches. The old test `reads_see_unacked_writes_on_the_writer` asserted the bug and was replaced.
+- **Tests:** `reads_see_a_write_only_once_it_is_durable`, `a_fenced_writers_lost_write_is_never_visible`, `records_in_a_committed_sst_are_visible_before_their_wal_confirms` (crates/engine/tests/recovery.rs); seeds `0x89` and `0x2ce`.
+- **Invariant:** the model's read rule (an observed write is effectively acknowledged).
+
+### B-15. A writer paused between its epoch bump and its WAL fence could own the WAL behind a newer writer
+
+- **Found by:** the simulator (M4), seed `0x1c4f`, after B-14 was fixed. Swarm config from `Config::from_seed(0x1c4f)`: a `TakeoverWriter` 0.58 s into the run, while writer#1 was still opening (pause 2.97 s), and large forward clock jumps.
+- **Symptom:**
+  1. writer#1 committed epoch 1 and was paused before listing the WAL.
+  2. writer#4 opened completely (epoch 2, fence 1) and acknowledged writes.
+  3. writer#1 resumed, fenced the WAL at id 4, and finished opening.
+  4. writer#4's next WAL PUT failed (`Fenced`). writer#1, now owning the WAL, acknowledged writes (`k03 = c1-39`), but it could never flush: every manifest commit failed with `EpochFenced`.
+  5. A read on writer#4, the writer with the newest epoch, returned `None` for `k03` after the acknowledgement.
+- **Root cause:** `Db::open` is two requests: an epoch CAS, then the WAL fence. docs/design.md §6.1 argued that a *crash* between them is harmless, but missed a *pause*. The two fences (epoch and WAL) could end up owned by different writers.
+- **Fix (uncommitted):** step 2b of `Db::open`. After claiming the fence, re-read the newest manifest, and give up with `EpochFenced` unless its `writer_epoch` is ours (proof in docs/design.md §6.1). The newer writer is still WAL-fenced by the stale writer's fence, which costs liveness: it stops and is restarted. The simulator's writer process models that supervisor restart (`writer_life`).
+- **Tests:** `a_writer_paused_between_epoch_bump_and_wal_fence_gives_up` in crates/engine/tests/recovery.rs (fails with the fix reverted) and the simulator scenario of the same name (fails with the fix reverted). Seed `0x1c4f` is kept, but with the supervisor restart in place it no longer fails without the fix, so the scenario is the real regression test.
+- **Invariant:** the model's read rule on the newest-epoch writer.
+
+## Simulator bugs
+
+Bugs in the simulator itself, found while bringing it up (M4). None was "fixed" by weakening a check (CLAUDE.md §7.3): each made the simulator model something wrongly, and the fix makes it model it correctly. Their seeds are kept in `tests/regression_seeds.txt`.
+
+### S-1. A writer that finished opening late was treated as the current writer
+
+- **Seed:** `0x6a`.
+- **Symptom:** a scan on writer#1 missed an acknowledged write.
+- **Cause:** writer#1 was paused by a takeover while its open was completing. When it resumed, the simulator's client router made it "the writer", although writers with epochs 2 and 3 had opened since, and checked its stale reads for linearizability.
+- **Fix:** clients are routed to the newest-epoch writer. A writer's reads are checked fully only if no newer writer epoch had been committed when the read returned (docs/design.md §11.5). This is the precise version of the rule, not a weaker one: a superseded writer can't know it until its next write fails.
+
+### S-2. Zombie processes kept running through the final check
+
+- **Seed:** `0x2d3`.
+- **Symptom:** "a fresh replica disagrees with the writer after a full flush".
+- **Cause:** the heal step stopped only the most recent zombie. An older zombie writer kept retrying commits (and taking the final writer's attention), and the final writer's flush could return `AlreadyRunning` against its own background flush.
+- **Fix:** the heal step stops every process, and the final flush loops until `Nothing`.
+
+### S-3. A failed open was never retried
+
+- **Seed:** `0x89` (the same run that showed B-14).
+- **Symptom:** a takeover writer's `Db::open` failed on an ambiguous PUT after it had fenced the WAL, and nothing restarted it. The run carried on with no working writer, so liveness was never tested.
+- **Fix:** writer, compactor and replica opens are retried every 500 ms, as a supervisor would.
+
+### S-4. A retried PUT was counted as a second creation
+
+- **Seed:** `0x41be`, found in a 20 000-seed sweep after the revival checker was added.
+- **Symptom:** the revival checker reported that the writer "believes it committed version 7, which it re-created after a newer version existed".
+- **Cause:** the writer's create of version 7 really landed, with its response lost, and the compactor built version 8 on top of it. The writer's retry was then "request lost". `NetStore` decided whether a PUT applied by comparing the stored bytes, and found the first attempt's bytes. So the retry counted as a second creation after version 8.
+- **Fix:** a PUT counts as applied only if the bytes weren't already there before it. Write tokens make the bytes unique per write.
