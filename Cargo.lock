@@ -566,7 +566,13 @@ dependencies = [
 name = "cirrus-bench"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "cirrus-cache",
  "cirrus-engine",
+ "cirrus-format",
+ "cirrus-runtime",
+ "cirrus-storage",
+ "tokio",
 ]
 
 [[package]]
@@ -644,7 +650,12 @@ dependencies = [
 name = "cirrus-sim"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "cirrus-cache",
  "cirrus-engine",
+ "cirrus-format",
+ "cirrus-runtime",
+ "cirrus-storage",
 ]
 
 [[package]]

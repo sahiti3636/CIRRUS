@@ -1,3 +1,17 @@
 # Simulator seeds that once failed. `cargo sim --regression` runs every seed
 # listed here; CI runs it on every change. One seed per line (hex or decimal),
 # optionally followed by `# <docs/bugs.md entry>`. Never delete a line.
+#
+# A seed's meaning is tied to the simulator's config and workload generators
+# (crates/sim/src/sim.rs). For the protocol races random seeds hit rarely,
+# the scripted scenarios in crates/sim/tests/scenarios.rs are the regression
+# test; they run with `cargo nextest`.
+0x89      # B-14 (dirty reads): found it; failed until reads used the durable snapshot
+0x2ce     # B-14: fails with the fix reverted (negative control)
+0x1c4f    # B-15 (stale opener fences the WAL): found it
+0x221     # B-11 (GC floor): fails with the floor reverted (negative control)
+0x91      # B-13 (manifest revival): fails with the base HEAD check reverted
+0x6a      # S-1 (simulator): a writer that finished opening late was treated as current
+0x2d3     # S-2 (simulator): zombies kept running through the final check
+0x9       # first-sweep failure (final replica disagreement); passes since S-1..S-3, cause not isolated
+0x41be    # S-4 (simulator): a retried PUT was counted as a second creation

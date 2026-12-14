@@ -7,7 +7,12 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+bytes.workspace = true
+cirrus-cache.workspace = true
 cirrus-engine.workspace = true
+cirrus-format.workspace = true
+cirrus-runtime.workspace = true
+cirrus-storage.workspace = true
 
 [lints]
 workspace = true
