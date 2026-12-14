@@ -6,8 +6,20 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+# `--store s3:BUCKET` / `--store minio`. Off by default (no AWS SDK in a
+# plain workspace build); `cargo ycsb` needs `--features s3` for MinIO.
+s3 = ["cirrus-storage/s3"]
+
 [dependencies]
+bytes.workspace = true
+cirrus-cache.workspace = true
 cirrus-engine.workspace = true
+cirrus-format.workspace = true
+cirrus-runtime.workspace = true
+cirrus-storage.workspace = true
+# Benchmarks only (CLAUDE.md §2: tokio in binaries and production adapters).
+tokio = { version = "1", features = ["rt-multi-thread", "time", "macros"] }
 
 [lints]
 workspace = true

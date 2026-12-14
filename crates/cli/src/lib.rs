@@ -62,25 +62,51 @@ pub fn open_store(spec: &str) -> Result<Arc<dyn ObjectStore>, String> {
 }
 
 #[cfg(feature = "s3")]
-fn open_s3(bucket: &str) -> Result<Arc<dyn ObjectStore>, String> {
-    use cirrus_storage::{S3Config, S3Store};
+fn s3_config(bucket: &str) -> Result<cirrus_storage::S3Config, String> {
     let var = |k: &str| std::env::var(k).ok();
     let need = |k: &str| var(k).ok_or(format!("{k} is not set"));
     let endpoint = var("CIRRUS_S3_ENDPOINT");
-    let cfg = S3Config {
+    Ok(cirrus_storage::S3Config {
         force_path_style: endpoint.is_some(),
         endpoint,
         region: var("CIRRUS_S3_REGION").unwrap_or_else(|| "us-east-1".to_owned()),
         bucket: bucket.to_owned(),
         access_key: need("AWS_ACCESS_KEY_ID")?,
         secret_key: need("AWS_SECRET_ACCESS_KEY")?,
-    };
-    Ok(Arc::new(S3Store::new(&cfg)))
+    })
+}
+
+#[cfg(feature = "s3")]
+fn open_s3(bucket: &str) -> Result<Arc<dyn ObjectStore>, String> {
+    Ok(Arc::new(cirrus_storage::S3Store::new(&s3_config(bucket)?)))
 }
 
 #[cfg(not(feature = "s3"))]
 fn open_s3(_bucket: &str) -> Result<Arc<dyn ObjectStore>, String> {
     Err("this binary was built without S3 support: rebuild with --features s3".to_owned())
+}
+
+/// Creates the bucket of an `s3:BUCKET` store if it doesn't exist (for a
+/// fresh local MinIO). A no-op for `local:` stores, whose directory
+/// [`open_store`] creates.
+pub async fn create_bucket(spec: &str) -> Result<(), String> {
+    match spec.strip_prefix("s3:") {
+        Some(bucket) => create_s3_bucket(bucket).await,
+        None => Ok(()),
+    }
+}
+
+#[cfg(feature = "s3")]
+async fn create_s3_bucket(bucket: &str) -> Result<(), String> {
+    cirrus_storage::S3Store::new(&s3_config(bucket)?)
+        .ensure_bucket()
+        .await
+        .map_err(|e| format!("create bucket {bucket}: {e}"))
+}
+
+#[cfg(not(feature = "s3"))]
+async fn create_s3_bucket(bucket: &str) -> Result<(), String> {
+    open_s3(bucket).map(|_| ())
 }
 
 /// The engine's `Env` over a real store, clock, timers and randomness.
