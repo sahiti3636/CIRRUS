@@ -34,7 +34,7 @@ Run on 2026-12-14, Apple M3 Pro, macOS 15.7.5, rustc 1.85.0, with the pinned Min
 ## Limitations (honest list)
 
 - **One AWS S3 run, small.** The contract suite (18/18) and the YCSB matrix ran on AWS S3 once, on 2026-12-15, from one instance in one AZ, with 100 MB of data. The contract checks outcomes, so it doesn't show whether AWS returned 409 `Conflict` on the racing writes; the engine's handling of 409 is still covered by the simulator and the mocked-HTTP adapter tests. 100 000-operation B and E runs proved too short on S3 and were repeated at 1 000 000.
-- **WAL PUT cost.** Under load the group commit chains PUTs: measured on AWS S3, about 34 PUT/s per busy writer (one every ~29 ms), around $441 per month regardless of data size. This makes Cirrus more expensive than the EBS baseline below about 1 055 GB (docs/benchmarks.md §Cost model). An interval-only flush mode would cut that cost; it isn't implemented (a product decision).
+- **WAL PUT cost.** Under load the group commit chains PUTs: measured on AWS S3, about 34 PUT/s per busy writer (one every ~29 ms), around $441 per month regardless of data size. This makes Cirrus more expensive than the EBS baseline below about 1 055 GB (docs/benchmarks.md §Cost model). An interval-only flush mode would cut that cost; it was considered and not implemented (owner action 5).
 - **Replica freshness.** Replicas see only flushed SSTs (no WAL tailing): data reaches replicas only after a memtable flush (64 MiB by default) or an explicit `cirrus-writer --flush`.
 - **No snapshots.** Compaction drops shadowed versions; adding snapshots would need §8.4 revisited.
 - **Simulator reach** (design.md §11.10):
@@ -52,9 +52,9 @@ Run on 2026-12-14, Apple M3 Pro, macOS 15.7.5, rustc 1.85.0, with the pinned Min
 
 1. **Commit everything** (the file list is in the final message of this session and in each phase report). Nothing was committed or pushed.
 2. ~~AWS S3 run~~ **Done (2026-12-15).** Contract 18/18 on AWS S3; YCSB matrix and 1M-op group-commit runs on an `m7gd.xlarge` in us-east-1, all 0 errors; the cost model now uses the measured WAL PUT rate (docs/benchmarks.md §Results: YCSB on AWS S3). Check that the instance, bucket and IAM user were deleted.
-3. **Verify the `--source` and `--docker` modes of `scripts/s3-test-server.sh`.** They have never run: this machine has no Go, and the Docker daemon is off. Only `--binary` (Homebrew's pinned MinIO) is verified.
+3. ~~Verify the `--source` and `--docker` modes~~ **Done (2026-12-15).** Both build the pinned commit (`9e49d5e7a648`, go1.24.8) and pass the live contract (18/18) and CLI (2/2) tests: `--source` with Homebrew Go on macOS arm64, `--docker` as a linux/arm64 image. All three modes are now verified.
 4. ~~Enable CI~~ **Done.** All jobs pass. The first `deep` run swept another 1 000 000 seeds (2 971 000 000 …) with 0 failures in 870.5 s. So 2 000 000 distinct seeds have now passed, half of them on the laptop and half in CI.
-5. **Decide on the WAL flush policy** (chained vs interval-only), given the cost finding.
+5. ~~Decide on the WAL flush policy~~ **Decided (2026-12-15): keep chained flushing; no interval-only mode.** Chained gives ~55 ms writes on S3. Interval-only would cap a writer at 10 PUT/s (≈ $130 instead of ≈ $441 per month in the cost model) for roughly 80–130 ms writes. The saving matters mainly for deployments with many small write-heavy databases, which this project doesn't target. It would be a ~10-line change in `WalWriter::run_group_commit` behind a `WalOptions` setting, with no protocol change; the tradeoff is documented in docs/benchmarks.md §Cost model.
 
 ## Interview questions
 

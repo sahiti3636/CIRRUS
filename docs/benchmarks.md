@@ -220,7 +220,7 @@ At 100 writes/s and the measured ~29 ms PUT cycle, flushes chain: **34 PUT/s, $4
 
 **Where this goes wrong:**
 - **Cold reads are expensive.** Without the cache, the same load makes 416 713 GETs per million ops, about $864 per month for B. The disk tier makes them nearly free. Size it for the working set.
-- **More writers mean more WAL cost.** The $441 is per active writer, that is, per database. Many small databases each pay it; that is why the interval-only mode matters for them.
+- **More writers mean more WAL cost.** The $441 is per active writer, that is, per database. Many small databases each pay it; that is where an interval-only mode (considered, not implemented: docs/progress/final-audit.md) would matter.
 - **More write throughput costs almost nothing extra** once flushes chain: the PUT rate is capped by PUT latency, and each PUT just carries more records.
 
 ## Results: YCSB on AWS S3

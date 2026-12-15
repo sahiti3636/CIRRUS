@@ -17,9 +17,11 @@
 #
 # Modes (default: auto = first that works of cached build, --binary from PATH
 # if its commit matches, --source, --docker):
-#   --source       NOT YET VERIFIED (never run: no Go on the dev machine).
+#   --source       verified 2026-12-15 on macOS arm64 (Homebrew Go 1.27.5;
+#                  GOTOOLCHAIN fetched go1.24.8): contract 18/18, CLI 2/2.
 #                  Build with a local Go (>= 1.21; GOTOOLCHAIN fetches go1.24.8).
-#   --docker       NOT YET VERIFIED (never run: Docker daemon was off).
+#   --docker       verified 2026-12-15 (Docker 29.5.3, linux/arm64 image):
+#                  contract 18/18, CLI 2/2.
 #                  Build inside Docker from scripts/minio-pinned.Dockerfile;
 #                  base images pinned by digest; no local Go needed.
 #   --binary PATH  verified 2026-11-13 with Homebrew's build of the pinned
@@ -50,7 +52,7 @@ while [[ $# -gt 0 ]]; do
     --docker) MODE=docker ;;
     --binary) MODE=binary; BINARY="${2:?--binary needs a path}"; shift ;;
     --port) PORT="${2:?--port needs a number}"; shift ;;
-    -h|--help) sed -n '2,27p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
   shift
