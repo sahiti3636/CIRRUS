@@ -56,7 +56,7 @@ The sweep runs single-threaded simulations in parallel **processes**: `sweep.rs`
 
 ## Design decisions
 
-- **Seed blocks in CI.** The weekly deep job sweeps `[week·10⁶, (week+1)·10⁶)`, so CI never repeats a block it has already run, and any failure can be reproduced with `cargo sim --seed S`. The per-push job runs the fixed 10k block plus the regression file: a cheap, stable gate.
+- **Seed blocks in CI.** (Update, 2026-12-15: the weekly schedule was removed after 2M seeds had passed; the deep job now runs only when started by hand.) The weekly deep job sweeps `[week·10⁶, (week+1)·10⁶)`, so CI never repeats a block it has already run, and any failure can be reproduced with `cargo sim --seed S`. The per-push job runs the fixed 10k block plus the regression file: a cheap, stable gate.
 - **No live MinIO in CI.** The 18 live S3 contract cases need the pinned MinIO, and upstream binaries and images are gone (CLAUDE.md §0). CI runs only the mocked-HTTP adapter tests. Enabling the live suite would need a hosted copy of the pinned binary (owner decision).
 
 ## Bugs found
