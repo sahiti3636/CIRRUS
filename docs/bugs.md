@@ -19,7 +19,7 @@ Every simulator-found fix also appends its seed to `tests/regression_seeds.txt`.
 - **Engine bugs:** B-14 (dirty reads on the writer) and B-15 (a stale opener fences the WAL behind a newer writer). Both were found in the first sweeps of M4.
 - **Simulator bugs:** S-1 … S-4, bugs in the harness itself.
 
-Their entries come after B-1 … B-13 (below), so the numbering stays in order. After those fixes, a 1 000 000-seed sweep with every fault type on found nothing new (docs/progress/phase-6-M5.md).
+Their entries come after B-1 … B-13 (below), so the numbering stays in order. B-16, a race in the dev store found by CI, is last. After those fixes, a 1 000 000-seed sweep with every fault type on found nothing new (docs/progress/phase-6-M5.md).
 
 ---
 
@@ -218,3 +218,15 @@ Bugs in the simulator itself, found while bringing it up (M4). None was "fixed" 
 - **Symptom:** the revival checker reported that the writer "believes it committed version 7, which it re-created after a newer version existed".
 - **Cause:** the writer's create of version 7 really landed, with its response lost, and the compactor built version 8 on top of it. The writer's retry was then "request lost". `NetStore` decided whether a PUT applied by comparing the stored bytes, and found the first attempt's bytes. So the retry counted as a second creation after version 8.
 - **Fix:** a PUT counts as applied only if the bytes weren't already there before it. Write tokens make the bytes unique per write.
+
+## Found by CI
+
+### B-16. `LocalFs` GET could pair one version's data with the next version's ETag
+
+- **Found by:** CI, on GitHub's Linux runner (run 49482607092, 2026-12-15): `local_fs::tests::if_match_counter_on_real_threads_loses_no_increments` ended at 199 instead of 200. It had passed on every earlier run, on macOS and in CI. No seed applies: it is a real-thread race in the dev store, outside the simulator (CLAUDE.md §6.1).
+- **Symptom:** four threads each increment a counter 50 times with GET → `If-Match` PUT → retry on 412. One increment was lost.
+- **Root cause:** `LocalFs::get` read the object's bytes by path, then called `meta_of(path)`, which opened and read the file *again* to compute the ETag (and `stat`ed it for `LastModified`). An `If-Match` or overwrite that renamed a new version into place between the two reads made GET return version n's data with version n+1's ETag. The thread then wrote n+1 with `If-Match` on n+1's ETag, which matched, and silently replaced the other thread's n+1. `head` and `list` had the same two-step read for `LastModified`.
+- **Impact:** limited to `LocalFs`, the development store. `S3Store` gets the body and ETag from one response. The engine never issues `If-Match`, and its only ETag use (the GC's manifest cache) is on manifests, which are never overwritten. The store contract (docs/design.md §3) was still violated: a GET must describe the bytes it returns.
+- **Fix (uncommitted):** `LocalFs::read_object` opens the file once and takes the bytes, ETag, size and `LastModified` from that one open file. Writers only ever rename a new file over the old one, so an open file is one immutable version. `get`, `head` and `list` all use it.
+- **Test:** `get_returns_the_etag_of_the_bytes_it_returns_under_overwrites` (crates/storage/src/local_fs.rs): one thread overwrites a key 500 times with varying contents while three threads GET it and check that the ETag and size match the returned bytes. With the fix reverted it failed 3 runs out of 3; with the fix it passes.
+- **Invariant:** the store contract's read consistency, caught through the `If-Match` lost-update test.

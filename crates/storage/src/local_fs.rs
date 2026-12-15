@@ -141,21 +141,35 @@ impl LocalFs {
     }
 
     fn meta_of(key: &str, path: &Path) -> Result<ObjectMeta, StoreError> {
-        let data = fs::read(path).map_err(io_err)?;
-        let md = fs::metadata(path).map_err(io_err)?;
+        Self::read_object(key, path).map(|(_, meta)| meta)
+    }
+
+    /// Reads one version of an object: its bytes, and metadata (etag, size,
+    /// `LastModified`) of **those same bytes**. Everything comes from one open
+    /// file. Writers never modify a file in place, they rename a new one over
+    /// it, so an open file is one immutable version. Reading by path twice
+    /// (once for the data, once for the etag) could pair version n's data with
+    /// version n+1's etag, and an `IfMatch` based on that pair would then
+    /// overwrite n+1 unseen: a lost update (B-16, docs/bugs.md).
+    fn read_object(key: &str, path: &Path) -> Result<(Vec<u8>, ObjectMeta), StoreError> {
+        let mut f = File::open(path).map_err(io_err)?;
+        let mut data = Vec::new();
+        f.read_to_end(&mut data).map_err(io_err)?;
+        let md = f.metadata().map_err(io_err)?;
         let secs = md
             .modified()
             .map_err(io_err)?
             .duration_since(UNIX_EPOCH)
             .map_err(|e| StoreError::Other(e.to_string()))?
             .as_secs();
-        Ok(ObjectMeta {
+        let meta = ObjectMeta {
             key: key.to_owned(),
             size: data.len() as u64,
             etag: content_etag(&data),
             // S3 `LastModified` has whole-second resolution (docs/design.md §3).
             last_modified: Timestamp::from_millis(secs.saturating_mul(1000)),
-        })
+        };
+        Ok((data, meta))
     }
 
     /// Replaces `dest` with `temp` atomically and makes it durable.
@@ -204,9 +218,7 @@ impl LocalFs {
     }
 
     fn read_all(&self, key: &str) -> Result<(Bytes, ObjectMeta), StoreError> {
-        let path = self.path(key)?;
-        let data = fs::read(&path).map_err(io_err)?;
-        let meta = Self::meta_of(key, &path)?;
+        let (data, meta) = Self::read_object(key, &self.path(key)?)?;
         Ok((Bytes::from(data), meta))
     }
 
@@ -472,6 +484,48 @@ mod tests {
         // Not asserted (scheduling-dependent), but printed so a run shows the
         // CAS was actually contended rather than accidentally serial.
         eprintln!("if_match counter: {conflicts} CAS conflicts retried");
+    }
+
+    /// B-16 (docs/bugs.md): a GET racing overwrites must return the etag and
+    /// size of the bytes it returned, never of a newer version. `get` used to
+    /// read the file twice by path, so a rename in between paired one version's
+    /// data with the next one's etag; an `IfMatch` built on that pair lost an
+    /// update (seen once in CI as 199 instead of 200 in the counter test above).
+    #[test]
+    fn get_returns_the_etag_of_the_bytes_it_returns_under_overwrites() {
+        const VERSIONS: u64 = 500;
+        let s = Arc::new(temp_fs());
+        block_on(s.put("k", Bytes::from_static(b"v0"), PutMode::Overwrite)).expect("init");
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let (s, done) = (Arc::clone(&s), Arc::clone(&done));
+            std::thread::spawn(move || {
+                // Lengths vary too, so a torn size is caught as well as a torn etag.
+                for i in 1..=VERSIONS {
+                    let body = Bytes::from(format!("v{i}-{}", "x".repeat((i % 7) as usize)));
+                    block_on(s.put("k", body, PutMode::Overwrite)).expect("overwrite");
+                }
+                done.store(true, Ordering::SeqCst);
+            })
+        };
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                let (s, done) = (Arc::clone(&s), Arc::clone(&done));
+                std::thread::spawn(move || {
+                    let mut reads = 0u64;
+                    while !done.load(Ordering::SeqCst) {
+                        let got = block_on(s.get("k")).expect("exists");
+                        assert_eq!(got.meta.etag, content_etag(&got.data), "torn get: etag");
+                        assert_eq!(got.meta.size, got.data.len() as u64, "torn get: size");
+                        reads += 1;
+                    }
+                    reads
+                })
+            })
+            .collect();
+        writer.join().expect("writer");
+        let reads: u64 = readers.into_iter().map(|h| h.join().expect("reader")).sum();
+        eprintln!("torn-get check: {reads} GETs against {VERSIONS} overwrites");
     }
 
     /// An `Overwrite` racing an `IfMatch` must not let the CAS succeed against
