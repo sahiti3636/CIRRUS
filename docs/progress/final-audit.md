@@ -7,7 +7,7 @@ Cirrus against the "impressive enough" bar in CLAUDE.md §10, with evidence, lim
 | Criterion | Status | Evidence |
 |---|---|---|
 | A reproducible benchmark table with p50/p99 latency and cost per million ops | **Met, on local MinIO.** Not yet on AWS S3 | docs/benchmarks.md: 12-run YCSB A/B/C/E × cache-mode matrix with p50/p99/p99.9, throughput, hit rates by tier, and requests and $ per million ops; plus group-commit and added-latency runs; a cost model vs a 3-replica EBS gp3 baseline (100 GB / 1 TB / 10 TB, break-even ≈ 790 GB). Hardware, versions and commands are recorded. The AWS run is an owner action (steps and < $1 cost estimate in §AWS run) |
-| ≥ 1M simulated seeds passing with all fault types enabled | **Met** | `cargo sim --seeds 1000000 --jobs 10 --chunk 500`: 1 000 000 ran, 0 failed, 361.7 s on an M3 Pro (docs/progress/phase-6-M5.md). Fault types: docs/design.md §11.4. Every type is on in a share of seeds (swarm testing), not all at once in every seed |
+| ≥ 1M simulated seeds passing with all fault types enabled | **Met (2M)** | `cargo sim --seeds 1000000 --jobs 10 --chunk 500`: 1 000 000 ran, 0 failed, 361.7 s on an M3 Pro (docs/progress/phase-6-M5.md); plus CI's `deep` job, 1 000 000 more (2 971 000 000 …), 0 failed, 870.5 s on GitHub's runner. Fault types: docs/design.md §11.4. Every type is on in a share of seeds (swarm testing), not all at once in every seed |
 | A bug log with real, non-trivial bugs the simulator caught | **Met** | docs/bugs.md **B-14** (dirty reads on the writer: a seen value could vanish) and **B-15** (a writer paused between epoch bump and WAL fence owned the WAL behind a newer writer). Both are real protocol bugs in reviewed code. Also S-1…S-4 (simulator bugs) and B-1…B-13 from design review, mutation testing and the live MinIO run |
 | Design docs that explain *why* each protocol is safe | **Met** | docs/design.md §4 (fencing), §5 (GC clock, +1 s proof), §6 (manifest CAS, open, flush, durable reads), §7 (cache), §8 (compaction order and commit), §9 (replicas), §10 (GC), §11 (simulator); **§12 safety index** maps each protocol to its guarantee, argument and tests. Diagrams: docs/architecture.md |
 | Stands up to a 45-minute deep dive | Prepared | 10 questions with answers below; README.md as the overview |
@@ -53,7 +53,7 @@ Run on 2026-12-14, Apple M3 Pro, macOS 15.7.5, rustc 1.85.0, with the pinned Min
 1. **Commit everything** (the file list is in the final message of this session and in each phase report). Nothing was committed or pushed.
 2. **AWS S3 run:** docs/benchmarks.md §AWS run (a bucket and an `m7gd.xlarge` in us-east-1; under $1). It replaces the MinIO-only caveat and checks the cost model's assumptions.
 3. **Verify the `--source` and `--docker` modes of `scripts/s3-test-server.sh`.** They have never run: this machine has no Go, and the Docker daemon is off. Only `--binary` (Homebrew's pinned MinIO) is verified.
-4. **Enable CI:** push `.github/workflows/ci.yml` and check the first run, especially the weekly `deep` job's 180-minute timeout (docs/progress/phase-6-M5.md).
+4. ~~Enable CI~~ **Done.** All jobs pass. The first `deep` run swept another 1 000 000 seeds (2 971 000 000 …) with 0 failures in 870.5 s. So 2 000 000 distinct seeds have now passed, half of them on the laptop and half in CI.
 5. **Decide on the WAL flush policy** (chained vs interval-only), given the cost finding.
 
 ## Interview questions

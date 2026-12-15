@@ -80,7 +80,8 @@ See docs/progress/final-audit.md. The final full check ran on the finished tree.
 
 ## Not done / Needs owner action
 
-- **Enable CI:** push `.github/workflows/ci.yml`. Then check that the first run is green, especially the `deep` job, which needs about 1–3 h on a 2-core runner, against a `timeout-minutes` of 180. If it times out, shard the sweep with a matrix (for example 4 × 250k).
+- ~~Enable CI~~ **Done (2026-12-14).** The owner pushed the workflow. The first push run and a manually triggered run (run 49349044092) both passed all jobs. The `deep` job swept **1 000 000 new seeds, 2 971 000 000 … 2 971 999 999: 0 failed, 870.5 s**, and ran all 384 tests with `PROPTEST_CASES=10000`. The whole job took 17 min, well inside its 180-minute limit, so no sharding is needed.
+- `actions/checkout` moved from v4 (Node 20, deprecated on GitHub runners) to v7 (Node 24).
 - Pinning the actions to commit SHAs is optional. The file uses major-version tags.
 
 ## Files changed
