@@ -1,0 +1,206 @@
+=== RUN workload=a cache=memory 2026-12-15T05:58:13Z
+workload A: 100000 records of 1000 B, 100000 ops (20000 warm-up), 64 clients, cache memory, store s3:cirrus-bench-bucket, added latency AddedLatency { read: 0ns, write: 0ns }, group commit 100ms
+loaded in 10.1 s
+throughput 2082 ops/s over 48.0 s (99968 ops)
+| op | count | errors | p50 µs | p99 µs | p99.9 µs | mean µs |
+|---|---|---|---|---|---|---|
+| Read | 49848 | 0 | 5 | 37 | 25798 | 67 |
+| Update | 50120 | 0 | 53751 | 127164 | 284621 | 56246 |
+block reads: 99.1% memory, 0.0% disk, 0.9% store (114 store fetches, 7526262 B)
+requests: 1626 PUT, 45 GET, 114 ranged GET, 0 suffix GET, 0 HEAD, 45 LIST, 0 DELETE; 51616042 B up, 7537647 B down
+per million ops: 16715 class-A requests, 1591 class-B requests -> S3 request cost $0.08
+stored: 266381435 B
+exit=0
+=== RUN workload=a cache=disk 2026-12-15T05:59:23Z
+workload A: 100000 records of 1000 B, 100000 ops (20000 warm-up), 64 clients, cache memory+disk, store s3:cirrus-bench-bucket, added latency AddedLatency { read: 0ns, write: 0ns }, group commit 100ms
+loaded in 10.0 s
+throughput 2048 ops/s over 48.8 s (99968 ops)
+| op | count | errors | p50 µs | p99 µs | p99.9 µs | mean µs |
+|---|---|---|---|---|---|---|
+| Read | 50270 | 0 | 3 | 76 | 27486 | 82 |
+| Update | 49698 | 0 | 55526 | 124639 | 132784 | 56987 |
+block reads: 8.7% memory, 90.3% disk, 1.1% store (127 store fetches, 8384606 B)
+requests: 1637 PUT, 47 GET, 127 ranged GET, 0 suffix GET, 0 HEAD, 47 LIST, 0 DELETE; 51182853 B up, 8396497 B down
+per million ops: 16845 class-A requests, 1741 class-B requests -> S3 request cost $0.08
+stored: 266031449 B
+exit=0
+=== RUN workload=a cache=cold 2026-12-15T06:00:33Z
+workload A: 100000 records of 1000 B, 100000 ops (20000 warm-up), 64 clients, cache cold, store s3:cirrus-bench-bucket, added latency AddedLatency { read: 0ns, write: 0ns }, group commit 100ms
+loaded in 9.3 s
+throughput 1897 ops/s over 52.7 s (99968 ops)
+| op | count | errors | p50 µs | p99 µs | p99.9 µs | mean µs |
+|---|---|---|---|---|---|---|
+| Read | 49859 | 0 | 4 | 35051 | 74436 | 6531 |
+| Update | 50109 | 0 | 56828 | 92188 | 134040 | 56474 |
+block reads: 0.0% memory, 0.0% disk, 100.0% store (12339 store fetches, 814502111 B)
+requests: 1722 PUT, 50 GET, 12339 ranged GET, 0 suffix GET, 0 HEAD, 50 LIST, 0 DELETE; 51610206 B up, 814514761 B down
+per million ops: 17726 class-A requests, 123930 class-B requests -> S3 request cost $0.14
+stored: 266504624 B
+exit=0
+=== RUN workload=b cache=memory 2026-12-15T06:01:49Z
+workload B: 100000 records of 1000 B, 100000 ops (20000 warm-up), 64 clients, cache memory, store s3:cirrus-bench-bucket, added latency AddedLatency { read: 0ns, write: 0ns }, group commit 100ms
+loaded in 10.0 s
+throughput 8208 ops/s over 12.2 s (99968 ops)
+| op | count | errors | p50 µs | p99 µs | p99.9 µs | mean µs |
+|---|---|---|---|---|---|---|
+| Read | 95039 | 0 | 2 | 24 | 36 | 11 |
+| Update | 4929 | 0 | 132245 | 145887 | 172198 | 129939 |
+block reads: 100.0% memory, 0.0% disk, 0.0% store (15 store fetches, 888774 B)
+requests: 97 PUT, 12 GET, 15 ranged GET, 0 suffix GET, 0 HEAD, 12 LIST, 0 DELETE; 5072541 B up, 891810 B down
+per million ops: 1090 class-A requests, 270 class-B requests -> S3 request cost $0.01
+stored: 210724857 B
+exit=0
+=== RUN workload=b cache=disk 2026-12-15T06:02:14Z
+workload B: 100000 records of 1000 B, 100000 ops (20000 warm-up), 64 clients, cache memory+disk, store s3:cirrus-bench-bucket, added latency AddedLatency { read: 0ns, write: 0ns }, group commit 100ms
+loaded in 10.1 s
+throughput 13045 ops/s over 7.7 s (99968 ops)
+| op | count | errors | p50 µs | p99 µs | p99.9 µs | mean µs |
+|---|---|---|---|---|---|---|
+| Read | 95020 | 0 | 2 | 71 | 102 | 19 |
+| Update | 4948 | 0 | 58554 | 133115 | 136058 | 66094 |
+block reads: 9.7% memory, 90.1% disk, 0.2% store (9 store fetches, 594177 B)
+requests: 175 PUT, 8 GET, 9 ranged GET, 0 suffix GET, 0 HEAD, 8 LIST, 0 DELETE; 5096519 B up, 596201 B down
+per million ops: 1831 class-A requests, 170 class-B requests -> S3 request cost $0.01
+stored: 210662293 B
+exit=0
+=== RUN workload=b cache=cold 2026-12-15T06:02:34Z
+workload B: 100000 records of 1000 B, 100000 ops (20000 warm-up), 64 clients, cache cold, store s3:cirrus-bench-bucket, added latency AddedLatency { read: 0ns, write: 0ns }, group commit 100ms
+loaded in 9.0 s
+throughput 4410 ops/s over 22.7 s (99968 ops)
+| op | count | errors | p50 µs | p99 µs | p99.9 µs | mean µs |
+|---|---|---|---|---|---|---|
+| Read | 95005 | 0 | 3 | 44237 | 116282 | 11573 |
+| Update | 4963 | 0 | 47656 | 95638 | 118330 | 49095 |
+block reads: 0.0% memory, 0.0% disk, 100.0% store (40861 store fetches, 2697164891 B)
+requests: 687 PUT, 22 GET, 40861 ranged GET, 0 suffix GET, 0 HEAD, 22 LIST, 0 DELETE; 5141123 B up, 2697170457 B down
+per million ops: 7092 class-A requests, 408961 class-B requests -> S3 request cost $0.20
+stored: 210743955 B
+exit=0
+=== RUN workload=c cache=memory 2026-12-15T06:03:13Z
+workload C: 100000 records of 1000 B, 100000 ops (20000 warm-up), 64 clients, cache memory, store s3:cirrus-bench-bucket, added latency AddedLatency { read: 0ns, write: 0ns }, group commit 100ms
+loaded in 9.5 s
+throughput 351417 ops/s over 0.3 s (99968 ops)
+| op | count | errors | p50 µs | p99 µs | p99.9 µs | mean µs |
+|---|---|---|---|---|---|---|
+| Read | 99968 | 0 | 10 | 27 | 53 | 87 |
+block reads: 99.9% memory, 0.0% disk, 0.1% store (6 store fetches, 396119 B)
+requests: 0 PUT, 0 GET, 6 ranged GET, 0 suffix GET, 0 HEAD, 0 LIST, 0 DELETE; 0 B up, 396119 B down
+per million ops: 0 class-A requests, 60 class-B requests -> S3 request cost $0.00
+stored: 204567233 B
+exit=0
+=== RUN workload=c cache=disk 2026-12-15T06:03:24Z
+workload C: 100000 records of 1000 B, 100000 ops (20000 warm-up), 64 clients, cache memory+disk, store s3:cirrus-bench-bucket, added latency AddedLatency { read: 0ns, write: 0ns }, group commit 100ms
+loaded in 12.6 s
+throughput 139655 ops/s over 0.7 s (99968 ops)
+| op | count | errors | p50 µs | p99 µs | p99.9 µs | mean µs |
+|---|---|---|---|---|---|---|
+| Read | 99968 | 0 | 32 | 82 | 55279 | 261 |
+block reads: 36.4% memory, 63.3% disk, 0.2% store (5 store fetches, 330097 B)
+requests: 0 PUT, 0 GET, 5 ranged GET, 0 suffix GET, 0 HEAD, 0 LIST, 0 DELETE; 0 B up, 330097 B down
+per million ops: 0 class-A requests, 50 class-B requests -> S3 request cost $0.00
+stored: 204567172 B
+exit=0
+=== RUN workload=c cache=cold 2026-12-15T06:03:39Z
+workload C: 100000 records of 1000 B, 100000 ops (20000 warm-up), 64 clients, cache cold, store s3:cirrus-bench-bucket, added latency AddedLatency { read: 0ns, write: 0ns }, group commit 100ms
+loaded in 10.2 s
+throughput 2571 ops/s over 38.9 s (99968 ops)
+| op | count | errors | p50 µs | p99 µs | p99.9 µs | mean µs |
+|---|---|---|---|---|---|---|
+| Read | 99968 | 0 | 24164 | 56649 | 233448 | 23891 |
+block reads: 0.0% memory, 0.0% disk, 100.0% store (78487 store fetches, 5180933513 B)
+requests: 0 PUT, 0 GET, 78487 ranged GET, 0 suffix GET, 0 HEAD, 0 LIST, 0 DELETE; 0 B up, 5180933513 B down
+per million ops: 0 class-A requests, 785121 class-B requests -> S3 request cost $0.31
+stored: 204567012 B
+exit=0
+=== RUN workload=e cache=memory 2026-12-15T06:04:36Z
+workload E: 100000 records of 1000 B, 100000 ops (20000 warm-up), 64 clients, cache memory, store s3:cirrus-bench-bucket, added latency AddedLatency { read: 0ns, write: 0ns }, group commit 100ms
+loaded in 9.4 s
+throughput 14359 ops/s over 7.0 s (99968 ops)
+| op | count | errors | p50 µs | p99 µs | p99.9 µs | mean µs |
+|---|---|---|---|---|---|---|
+| Insert | 5079 | 0 | 57415 | 148344 | 156144 | 66761 |
+| Scan | 94889 | 0 | 56 | 116 | 137 | 57 |
+block reads: 100.0% memory, 0.0% disk, 0.0% store (0 store fetches, 0 B)
+requests: 173 PUT, 7 GET, 0 ranged GET, 0 suffix GET, 0 HEAD, 7 LIST, 0 DELETE; 5231073 B up, 1771 B down
+per million ops: 1801 class-A requests, 70 class-B requests -> S3 request cost $0.01
+stored: 210830020 B
+exit=0
+=== RUN workload=e cache=disk 2026-12-15T06:04:55Z
+workload E: 100000 records of 1000 B, 100000 ops (20000 warm-up), 64 clients, cache memory+disk, store s3:cirrus-bench-bucket, added latency AddedLatency { read: 0ns, write: 0ns }, group commit 100ms
+loaded in 10.0 s
+throughput 14608 ops/s over 6.8 s (99968 ops)
+| op | count | errors | p50 µs | p99 µs | p99.9 µs | mean µs |
+|---|---|---|---|---|---|---|
+| Insert | 5104 | 0 | 60407 | 147555 | 156752 | 68211 |
+| Scan | 94864 | 0 | 94 | 217 | 1834 | 103 |
+block reads: 49.4% memory, 50.5% disk, 0.1% store (0 store fetches, 0 B)
+requests: 173 PUT, 6 GET, 0 ranged GET, 0 suffix GET, 0 HEAD, 6 LIST, 0 DELETE; 5256773 B up, 1771 B down
+per million ops: 1791 class-A requests, 60 class-B requests -> S3 request cost $0.01
+stored: 210816638 B
+exit=0
+=== RUN workload=e cache=cold 2026-12-15T06:05:14Z
+workload E: 100000 records of 1000 B, 100000 ops (20000 warm-up), 64 clients, cache cold, store s3:cirrus-bench-bucket, added latency AddedLatency { read: 0ns, write: 0ns }, group commit 100ms
+loaded in 10.2 s
+throughput 1048 ops/s over 95.4 s (99968 ops)
+| op | count | errors | p50 µs | p99 µs | p99.9 µs | mean µs |
+|---|---|---|---|---|---|---|
+| Insert | 5033 | 0 | 53650 | 233433 | 633778 | 65793 |
+| Scan | 94935 | 0 | 55991 | 125518 | 294311 | 58207 |
+block reads: 0.0% memory, 0.0% disk, 100.0% store (159203 store fetches, 10385095317 B)
+requests: 1813 PUT, 91 GET, 159203 ranged GET, 0 suffix GET, 0 HEAD, 91 LIST, 0 DELETE; 5277265 B up, 10385118340 B down
+per million ops: 19046 class-A requests, 1593450 class-B requests -> S3 request cost $0.73
+stored: 210919597 B
+exit=0
+=== RUN workload=b cache=disk group-commit=10 2026-12-15T06:07:20Z
+workload B: 100000 records of 1000 B, 100000 ops (20000 warm-up), 64 clients, cache memory+disk, store s3:cirrus-bench-bucket, added latency AddedLatency { read: 0ns, write: 0ns }, group commit 10ms
+loaded in 10.7 s
+throughput 12584 ops/s over 7.9 s (99968 ops)
+| op | count | errors | p50 µs | p99 µs | p99.9 µs | mean µs |
+|---|---|---|---|---|---|---|
+| Read | 94842 | 0 | 2 | 72 | 106 | 22 |
+| Update | 5126 | 0 | 83822 | 162757 | 164687 | 84205 |
+block reads: 10.0% memory, 89.9% disk, 0.1% store (7 store fetches, 462141 B)
+requests: 202 PUT, 8 GET, 7 ranged GET, 0 suffix GET, 0 HEAD, 8 LIST, 0 DELETE; 5281042 B up, 464165 B down
+per million ops: 2101 class-A requests, 150 class-B requests -> S3 request cost $0.01
+stored: 210849126 B
+exit=0
+=== RUN workload=e cache=disk group-commit=10 2026-12-15T06:07:41Z
+workload E: 100000 records of 1000 B, 100000 ops (20000 warm-up), 64 clients, cache memory+disk, store s3:cirrus-bench-bucket, added latency AddedLatency { read: 0ns, write: 0ns }, group commit 10ms
+loaded in 9.9 s
+throughput 18096 ops/s over 5.5 s (99968 ops)
+| op | count | errors | p50 µs | p99 µs | p99.9 µs | mean µs |
+|---|---|---|---|---|---|---|
+| Insert | 4922 | 0 | 53735 | 74889 | 81641 | 53810 |
+| Scan | 95046 | 0 | 93 | 212 | 1815 | 101 |
+block reads: 49.1% memory, 50.8% disk, 0.1% store (0 store fetches, 0 B)
+requests: 193 PUT, 6 GET, 0 ranged GET, 0 suffix GET, 0 HEAD, 6 LIST, 0 DELETE; 5070817 B up, 1518 B down
+per million ops: 1991 class-A requests, 60 class-B requests -> S3 request cost $0.01
+stored: 210638950 B
+exit=0
+=== RUN workload=b cache=disk group-commit=30 2026-12-15T06:07:59Z
+workload B: 100000 records of 1000 B, 100000 ops (20000 warm-up), 64 clients, cache memory+disk, store s3:cirrus-bench-bucket, added latency AddedLatency { read: 0ns, write: 0ns }, group commit 30ms
+loaded in 11.7 s
+throughput 18186 ops/s over 5.5 s (99968 ops)
+| op | count | errors | p50 µs | p99 µs | p99.9 µs | mean µs |
+|---|---|---|---|---|---|---|
+| Read | 94932 | 0 | 2 | 72 | 101 | 19 |
+| Update | 5036 | 0 | 55420 | 88600 | 92091 | 57151 |
+block reads: 9.8% memory, 90.0% disk, 0.2% store (7 store fetches, 462141 B)
+requests: 188 PUT, 6 GET, 7 ranged GET, 0 suffix GET, 0 HEAD, 6 LIST, 0 DELETE; 5187724 B up, 463659 B down
+per million ops: 1941 class-A requests, 130 class-B requests -> S3 request cost $0.01
+stored: 210770116 B
+exit=0
+=== RUN workload=e cache=disk group-commit=30 2026-12-15T06:08:18Z
+workload E: 100000 records of 1000 B, 100000 ops (20000 warm-up), 64 clients, cache memory+disk, store s3:cirrus-bench-bucket, added latency AddedLatency { read: 0ns, write: 0ns }, group commit 30ms
+loaded in 10.1 s
+throughput 14247 ops/s over 7.0 s (99968 ops)
+| op | count | errors | p50 µs | p99 µs | p99.9 µs | mean µs |
+|---|---|---|---|---|---|---|
+| Insert | 5013 | 0 | 61301 | 507825 | 536573 | 71266 |
+| Scan | 94955 | 0 | 94 | 214 | 1518 | 100 |
+block reads: 49.5% memory, 50.4% disk, 0.1% store (0 store fetches, 0 B)
+requests: 189 PUT, 7 GET, 0 ranged GET, 0 suffix GET, 0 HEAD, 7 LIST, 0 DELETE; 5164137 B up, 1771 B down
+per million ops: 1961 class-A requests, 70 class-B requests -> S3 request cost $0.01
+stored: 210743489 B
+exit=0
+=== ALL DONE 2026-12-15T06:08:38Z

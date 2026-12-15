@@ -68,7 +68,7 @@ Every store runs the same executable contract, `cirrus_storage::contract` (18 ca
 | `SimObjectStore` | always | passes |
 | `LocalFs` | always (temp dir) | passes |
 | `S3Store` against MinIO | `#[ignore]`d: `--run-ignored only` with `CIRRUS_TEST_S3_ENDPOINT` set (CLAUDE.md §8). Shown as skipped otherwise; fails if run without the endpoint | passes against the pinned MinIO (below), macOS arm64, 2026-11-13 |
-| `S3Store` against AWS S3 | same | **not run**: no AWS account configured |
+| `S3Store` against AWS S3 | same, with `CIRRUS_TEST_S3_ENDPOINT=https://s3.us-east-1.amazonaws.com` and the bucket and keys in `CIRRUS_TEST_S3_*` | passes, 18/18, from EC2 in us-east-1, 2026-12-15 (docs/benchmarks.md §Results: YCSB on AWS S3; raw output in `docs/results/aws-2026-12-15/`). The contract checks outcomes, not status codes, so it does not show whether AWS answered a lost race with 412 or 409; both map to the same contract result |
 
 **Pinned test server: MinIO `RELEASE.2025-10-15T17-29-55Z`, commit `9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a`.** Start it with [`scripts/s3-test-server.sh`](../scripts/s3-test-server.sh), which uses a throwaway data directory. Every MinIO observation below is from this exact build.
 

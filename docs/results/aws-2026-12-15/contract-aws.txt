@@ -1,0 +1,24 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.14s
+────────────
+ Nextest run ID 09bbf2cb-0776-441b-baa0-7a764adfcc2f with nextest profile: default
+    Starting 18 tests across 2 binaries (86 tests skipped)
+        PASS [   0.200s] ( 1/18) cirrus-storage s3::tests::contract::create_with_identical_content_still_fails
+        PASS [   0.203s] ( 2/18) cirrus-storage s3::tests::contract::create_on_absent_key_writes
+        PASS [   0.268s] ( 3/18) cirrus-storage s3::tests::contract::create_on_existing_key_fails_and_changes_nothing
+        PASS [   0.323s] ( 4/18) cirrus-storage s3::tests::contract::delete_is_idempotent
+        PASS [   0.225s] ( 5/18) cirrus-storage s3::tests::contract::different_content_gets_a_different_etag
+        PASS [   0.250s] ( 6/18) cirrus-storage s3::tests::contract::get_suffix_on_empty_object_is_empty_not_an_error
+        PASS [   0.361s] ( 7/18) cirrus-storage s3::tests::contract::get_range_is_exact_or_out_of_range
+        PASS [   0.283s] ( 8/18) cirrus-storage s3::tests::contract::get_suffix_semantics
+        PASS [   0.238s] ( 9/18) cirrus-storage s3::tests::contract::if_match_on_missing_key_is_not_found
+        PASS [   0.167s] (10/18) cirrus-storage s3::tests::contract::keys_are_validated
+        PASS [   0.261s] (11/18) cirrus-storage s3::tests::contract::if_match_with_current_etag_replaces
+        PASS [   0.264s] (12/18) cirrus-storage s3::tests::contract::if_match_with_stale_etag_is_precondition_failed
+        PASS [   0.230s] (13/18) cirrus-storage s3::tests::contract::metadata_is_consistent_and_whole_seconds
+        PASS [   0.232s] (14/18) cirrus-storage s3::tests::contract::missing_key_is_not_found_for_every_read
+        PASS [   0.250s] (15/18) cirrus-storage s3::tests::contract::overwrite_always_writes
+        PASS [   0.470s] (16/18) cirrus-storage s3::tests::contract::list_semantics
+        PASS [   0.241s] (17/18) cirrus-storage s3::tests::contract::racing_creates_have_exactly_one_winner
+        PASS [   0.265s] (18/18) cirrus-storage s3::tests::contract::racing_if_match_writers_have_exactly_one_winner
+────────────
+     Summary [   1.276s] 18 tests run: 18 passed, 86 skipped

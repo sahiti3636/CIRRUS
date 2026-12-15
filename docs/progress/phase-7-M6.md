@@ -4,6 +4,8 @@
 
 M6 is done, apart from the AWS run, which needs an account and money (**Needs owner action**).
 
+> **Update, 2026-12-15:** the AWS run has been done. The contract passes 18/18 on AWS S3, and the matrix ran on an `m7gd.xlarge` in us-east-1. The measured chained WAL PUT rate (~34 PUT/s, $441 per month) replaced the 40 ms assumption below, so the break-even is now ≈ 1 055 GB and 10 TB costs ≈ 1/6 of the baseline. See docs/benchmarks.md §Results: YCSB on AWS S3. The rest of this report is kept as written at the time.
+
 - **`cirrus-bench` / `cargo ycsb`:** a YCSB A/B/C/E driver. It measures p50/p99/p99.9 and throughput, with three cache modes (memory, memory + NVMe disk, cold) and a request-counting store wrapper.
 - **Runs:** the full 4 × 3 matrix ran against the pinned local MinIO, plus group-commit-interval runs and added-latency runs.
 - **Cost model:** compares Cirrus with an EBS gp3 three-replica baseline, with every price sourced and every assumption stated.

@@ -18,7 +18,7 @@ Per GB stored, object storage is roughly 14–20× cheaper than three EBS gp3 re
 - **Compaction is size-tiered**, because every rewrite costs PUTs.
 - **A tiered block cache** (memory, then local NVMe, then S3) makes hot reads local. A corrupt disk-cache entry is a miss, never an error.
 
-[docs/benchmarks.md](docs/benchmarks.md) has the measured trade-off, including where S3 is *more* expensive than EBS. Small, write-heavy databases pay more in WAL PUTs than they save on storage. In the worked example (2 000 ops/s, 5% writes), Cirrus is cheaper above about 800 GB, and about 7× cheaper at 10 TB.
+[docs/benchmarks.md](docs/benchmarks.md) has the measured trade-off, including where S3 is *more* expensive than EBS. Small, write-heavy databases pay more in WAL PUTs than they save on storage. In the worked example (2 000 ops/s, 5% writes), Cirrus is cheaper above about 1 TB, and about 6× cheaper at 10 TB. That uses the WAL PUT rate measured on AWS S3.
 
 ## The hard parts
 
@@ -113,10 +113,9 @@ More reading:
 
 Done:
 - the engine;
-- the simulator (1M seeds);
-- benchmarks against local MinIO.
+- the simulator (2M seeds: 1M on a laptop, 1M in CI);
+- benchmarks against local MinIO and on AWS S3 (one run, us-east-1, 2026-12-15), with the store contract passing on both.
 
 Not done yet:
-- **A run on real AWS S3.** Its steps and expected cost are in docs/benchmarks.md.
 - **Replica freshness.** Replicas read only flushed SSTs; tailing the WAL is a stretch goal.
 - **Snapshots.** None yet, so compaction drops shadowed versions.

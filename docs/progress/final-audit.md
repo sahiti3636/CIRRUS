@@ -6,7 +6,7 @@ Cirrus against the "impressive enough" bar in CLAUDE.md §10, with evidence, lim
 
 | Criterion | Status | Evidence |
 |---|---|---|
-| A reproducible benchmark table with p50/p99 latency and cost per million ops | **Met, on local MinIO.** Not yet on AWS S3 | docs/benchmarks.md: 12-run YCSB A/B/C/E × cache-mode matrix with p50/p99/p99.9, throughput, hit rates by tier, and requests and $ per million ops; plus group-commit and added-latency runs; a cost model vs a 3-replica EBS gp3 baseline (100 GB / 1 TB / 10 TB, break-even ≈ 790 GB). Hardware, versions and commands are recorded. The AWS run is an owner action (steps and < $1 cost estimate in §AWS run) |
+| A reproducible benchmark table with p50/p99 latency and cost per million ops | **Met, on local MinIO and on AWS S3** | docs/benchmarks.md: 12-run YCSB A/B/C/E × cache-mode matrix with p50/p99/p99.9, throughput, hit rates by tier, and requests and $ per million ops, run on local MinIO and again on AWS S3 from an `m7gd.xlarge` in us-east-1 (2026-12-15), plus 1M-op group-commit runs on S3; a cost model vs a 3-replica EBS gp3 baseline (100 GB / 1 TB / 10 TB) using the measured S3 WAL PUT rate, break-even ≈ 1 055 GB. Hardware, versions, commands and raw output (`docs/results/aws-2026-12-15/`) are recorded |
 | ≥ 1M simulated seeds passing with all fault types enabled | **Met (2M)** | `cargo sim --seeds 1000000 --jobs 10 --chunk 500`: 1 000 000 ran, 0 failed, 361.7 s on an M3 Pro (docs/progress/phase-6-M5.md); plus CI's `deep` job, 1 000 000 more (2 971 000 000 …), 0 failed, 870.5 s on GitHub's runner. Fault types: docs/design.md §11.4. Every type is on in a share of seeds (swarm testing), not all at once in every seed |
 | A bug log with real, non-trivial bugs the simulator caught | **Met** | docs/bugs.md **B-14** (dirty reads on the writer: a seen value could vanish) and **B-15** (a writer paused between epoch bump and WAL fence owned the WAL behind a newer writer). Both are real protocol bugs in reviewed code. Also S-1…S-4 (simulator bugs) and B-1…B-13 from design review, mutation testing and the live MinIO run |
 | Design docs that explain *why* each protocol is safe | **Met** | docs/design.md §4 (fencing), §5 (GC clock, +1 s proof), §6 (manifest CAS, open, flush, durable reads), §7 (cache), §8 (compaction order and commit), §9 (replicas), §10 (GC), §11 (simulator); **§12 safety index** maps each protocol to its guarantee, argument and tests. Diagrams: docs/architecture.md |
@@ -33,8 +33,8 @@ Run on 2026-12-14, Apple M3 Pro, macOS 15.7.5, rustc 1.85.0, with the pinned Min
 
 ## Limitations (honest list)
 
-- **No AWS S3 run.** Every S3 result is from the pinned MinIO on localhost. MinIO never returns 409 `Conflict`, which AWS does. The simulator covers it, and the adapter's translation is unit-tested with mocked HTTP. Latency and the 40 ms PUT assumption in the cost model are unverified.
-- **WAL PUT cost.** Under load the group commit chains PUTs: about 25 PUT/s per busy writer at 40 ms per PUT, around $324 per month regardless of data size. This makes Cirrus more expensive than the EBS baseline below about 800 GB (docs/benchmarks.md §Cost model). An interval-only flush mode would cut that cost; it isn't implemented (a product decision).
+- **One AWS S3 run, small.** The contract suite (18/18) and the YCSB matrix ran on AWS S3 once, on 2026-12-15, from one instance in one AZ, with 100 MB of data. The contract checks outcomes, so it doesn't show whether AWS returned 409 `Conflict` on the racing writes; the engine's handling of 409 is still covered by the simulator and the mocked-HTTP adapter tests. 100 000-operation B and E runs proved too short on S3 and were repeated at 1 000 000.
+- **WAL PUT cost.** Under load the group commit chains PUTs: measured on AWS S3, about 34 PUT/s per busy writer (one every ~29 ms), around $441 per month regardless of data size. This makes Cirrus more expensive than the EBS baseline below about 1 055 GB (docs/benchmarks.md §Cost model). An interval-only flush mode would cut that cost; it isn't implemented (a product decision).
 - **Replica freshness.** Replicas see only flushed SSTs (no WAL tailing): data reaches replicas only after a memtable flush (64 MiB by default) or an explicit `cirrus-writer --flush`.
 - **No snapshots.** Compaction drops shadowed versions; adding snapshots would need §8.4 revisited.
 - **Simulator reach** (design.md §11.10):
@@ -45,13 +45,13 @@ Run on 2026-12-14, Apple M3 Pro, macOS 15.7.5, rustc 1.85.0, with the pinned Min
 - **Timing assumption in GC** (design.md §10.4): process clocks must not run slower than real time by more than a factor of `grace / commit_deadline` (2 by default). Clock offsets don't matter.
 - **Liveness, not safety, under B-15's pattern.** A paused stale opener still fences the newer writer, which stops and must be restarted by a supervisor. There is no built-in supervisor outside the simulator.
 - **Seed `0x9`** in the regression file: its root cause wasn't isolated. It has passed since the simulator fixes S-1…S-3, and the file says so.
-- **Benchmarks are small:** 100 000 records (100 MB) on one laptop, with the client, engine and MinIO sharing 11 cores. The disk-tier p99.9 includes macOS file-I/O contention.
+- **Benchmarks are small:** 100 000 records (100 MB). On MinIO, the client, engine and MinIO share one laptop's 11 cores, and the disk-tier p99.9 includes macOS file-I/O contention. On S3, one 4-vCPU instance runs the client, writer and compactor.
 - **Credentials:** `S3Config` takes static keys. Instance roles and SSO profiles aren't wired in.
 
 ## Needs owner action
 
 1. **Commit everything** (the file list is in the final message of this session and in each phase report). Nothing was committed or pushed.
-2. **AWS S3 run:** docs/benchmarks.md §AWS run (a bucket and an `m7gd.xlarge` in us-east-1; under $1). It replaces the MinIO-only caveat and checks the cost model's assumptions.
+2. ~~AWS S3 run~~ **Done (2026-12-15).** Contract 18/18 on AWS S3; YCSB matrix and 1M-op group-commit runs on an `m7gd.xlarge` in us-east-1, all 0 errors; the cost model now uses the measured WAL PUT rate (docs/benchmarks.md §Results: YCSB on AWS S3). Check that the instance, bucket and IAM user were deleted.
 3. **Verify the `--source` and `--docker` modes of `scripts/s3-test-server.sh`.** They have never run: this machine has no Go, and the Docker daemon is off. Only `--binary` (Homebrew's pinned MinIO) is verified.
 4. ~~Enable CI~~ **Done.** All jobs pass. The first `deep` run swept another 1 000 000 seeds (2 971 000 000 …) with 0 failures in 870.5 s. So 2 000 000 distinct seeds have now passed, half of them on the laptop and half in CI.
 5. **Decide on the WAL flush policy** (chained vs interval-only), given the cost finding.
@@ -99,4 +99,4 @@ Run on 2026-12-14, Apple M3 Pro, macOS 15.7.5, rustc 1.85.0, with the pinned Min
 
     Determinism is checked by comparing trace hashes with logging on and off. Known limit: races without an `.await` can't be scheduled. B-8 is guarded by a real-thread stress test instead. → design.md §11.7, §11.9, §11.10.
 
-Bonus, likely in a cost discussion: **when is S3 not cheaper?** For small databases with steady writes. WAL PUTs are a fixed per-writer cost (≈ $160–650 per month depending on PUT latency), and per-GB savings only cover it above about 800 GB in the worked example. → docs/benchmarks.md §Cost model.
+Bonus, likely in a cost discussion: **when is S3 not cheaper?** For small databases with steady writes. WAL PUTs are a fixed per-writer cost (≈ $441 per month at the ~29 ms chained PUT measured on AWS S3), and per-GB savings only cover it above about 1 055 GB in the worked example. → docs/benchmarks.md §Cost model.
